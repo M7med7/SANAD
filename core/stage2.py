@@ -7,7 +7,8 @@ import os
 import logging
 import warnings
 import traceback
-from typing import List
+from dataclasses import replace
+from typing import List, Optional
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -16,12 +17,12 @@ os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "1"
 warnings.filterwarnings("ignore")
 logging.getLogger("ppocr").setLevel(logging.ERROR)
 logging.getLogger("paddle").setLevel(logging.ERROR)
+logger = logging.getLogger(__name__)
 
 import streamlit as st
 import pandas as pd
 
 from core.state import (
-    get_upload,
     get_multiple_uploads,
     set_extraction,
     get_extraction,
@@ -30,10 +31,10 @@ from core.state import (
 )
 from core.pipelines.extraction_pipeline import (
     MergedExtraction,
-    run_full_extraction,
     CableExtraction,
     CableExtractor,
     merge_extractions,
+    validate_extraction,
     SLDExtraction,
     PVModuleExtraction,
     InverterExtraction,
@@ -42,294 +43,260 @@ from core.pipelines.analysis_pipeline import (
     run_analysis_pipeline,
     Severity,
 )
-from core.gemini_client import GeminiError, get_api_key
+from core.pipelines.document_extractor import ExtractionSession, extract_document
 from core.pipelines.bom_builder import build_bom_from_extraction
 from core.pipelines.bom_generator import generate_bom_file
 
 
 def render_stage2():
-    """Render Stage 2: Extraction + Review."""
+    """Render Stage 2: Extraction → Confirm values → Review."""
     st.markdown('<div class="sg-h2">Design Review</div>', unsafe_allow_html=True)
-    
-    if not st.session_state.get("extraction_complete"):
-        _render_extraction_step()
-    else:
+
+    if st.session_state.get("extraction_complete"):
         _render_review_results()
+    elif st.session_state.get("pending_merged") is not None:
+        _render_confirm_step()
+    else:
+        _render_extraction_step()
 
 
 def _render_extraction_step():
     """Render the extraction step."""
     st.markdown("### Document Analysis")
-    
+
     upload_info = [
-        ("sld", "SLD", True),
-        ("pv_datasheet", "PV Datasheet", True),
-        ("inverter_datasheet", "Inverter Datasheet", True),
-        ("cable_sizing", "Cable Sizing", True),
+        ("sld", "SLD"),
+        ("pv_datasheet", "PV Datasheet"),
+        ("inverter_datasheet", "Inverter Datasheet"),
+        ("cable_sizing", "Cable Sizing"),
     ]
-    
     cols = st.columns(4)
-    for i, (key, name, is_multiple) in enumerate(upload_info):
+    for i, (key, name) in enumerate(upload_info):
         with cols[i]:
-            if is_multiple:
-                files = get_multiple_uploads(key)
-                if files:
-                    st.success(f"✓ {name}")
-                    st.caption(f"{len(files)} file(s)")
-                else:
-                    st.error(f"✗ {name}")
+            files = get_multiple_uploads(key)
+            if files:
+                st.success(f"✓ {name}")
+                st.caption(f"{len(files)} file(s)")
             else:
-                upload = get_upload(key)
-                if upload.get("bytes"):
-                    st.success(f"✓ {name}")
-                else:
-                    st.error(f"✗ {name}")
-    
+                st.error(f"✗ {name}")
+
     st.markdown("---")
-    
     use_ocr = st.checkbox(
         "Enable OCR Pipeline (slower but more accurate)",
         value=False,
-        help="OCR extracts raw text from PDFs. Enable if Vision alone doesn't work."
+        help="OCR extracts raw text from PDFs. Enable if Vision alone doesn't work.",
     )
-    
     if st.button("🔬 Analyze Documents", type="primary", use_container_width=True):
         _run_extraction_with_progress(use_ocr=use_ocr)
 
 
-def _run_extraction_with_progress(use_ocr: bool = False):
-    """Run extraction with all pipelines."""
-    
-    progress = st.progress(0, text="Starting extraction...")
-    log_container = st.container()
-    
-    try:
-        # Get uploads
-        def _pick_file(files, preferred_exts=("dxf", "pdf")):
-            if not files:
-                return {}
-            # prioritize preferred extensions in order
-            for ext in preferred_exts:
-                for f in files:
-                    name = f.get("name", "").lower()
-                    if name.endswith(f".{ext}"):
-                        return f
-            # fallback first with bytes
-            for f in files:
-                if f.get("bytes"):
-                    return f
-            return files[0]
+def _pick_file(files: list, preferred_exts=("dxf", "pdf")) -> dict:
+    """Prefer DXF over PDF for the SLD; otherwise the first file with content."""
+    if not files:
+        return {}
+    for ext in preferred_exts:
+        for f in files:
+            if f.get("name", "").lower().endswith(f".{ext}"):
+                return f
+    return next((f for f in files if f.get("bytes")), files[0])
 
-        sld_files = get_multiple_uploads("sld")
-        sld = _pick_file(sld_files)
-        pv_files = get_multiple_uploads("pv_datasheet") or []
-        inv_files = get_multiple_uploads("inverter_datasheet") or []
-        cable_files = get_multiple_uploads("cable_sizing") or []
-        
-        location = st.session_state.get("place", "")
-        tmin = st.session_state.get("tmin")
-        tmax = st.session_state.get("tmax")
-        
-        # Check API key (never echo any part of it to the page)
-        if not get_api_key():
-            st.error("❌ GOOGLE_API_KEY is not configured.")
-            st.caption("Locally: add GOOGLE_API_KEY to .env. On Streamlit Cloud: add it under App settings → Secrets.")
-            return
-        
+
+def _extract_many(session: ExtractionSession, files: list, doc_type: str, label: str,
+                  log, use_ocr: bool, target_wp: Optional[float] = None) -> list:
+    results = []
+    for i, f in enumerate(files):
+        if not f.get("bytes"):
+            continue
+        try:
+            result, source = extract_document(session, f["bytes"], doc_type, f.get("name"),
+                                              use_ocr=use_ocr, target_wp=target_wp)
+            results.append(result)
+            st.session_state["extraction_sources"][f"{label} {i + 1}"] = source
+            log.append(f"✅ {label} {i + 1}: {result.notes or 'read'}")
+        except Exception as e:  # noqa: BLE001 - one bad file must not stop the run
+            logger.exception("%s extraction failed", label)
+            log.append(f"⚠️ {label} {i + 1}: could not be read ({str(e)[:80]})")
+    return results
+
+
+def _run_extraction_with_progress(use_ocr: bool = False):
+    """Extract every document, merge, and hand over to the confirmation step."""
+    progress = st.progress(0, text="Starting extraction...")
+    session = ExtractionSession()
+    st.session_state["extraction_sources"] = {}
+    log: list = []
+
+    try:
         # ===== STEP 1: SLD =====
         progress.progress(10, text="[1/4] Processing SLD...")
+        sld = _pick_file(get_multiple_uploads("sld"))
         sld_data = SLDExtraction()
-        
         if sld.get("bytes"):
-            with log_container:
-                st.info("🔍 Extracting SLD...")
-            try:
-                sld_data = run_full_extraction(
-                    sld["bytes"],
-                    doc_type="sld",
-                    file_name=sld.get("name"),
-                    use_ocr=use_ocr,
-                    ocr_timeout=75,  # prev 60s
-                )
-                with log_container:
-                    st.success(f"✅ SLD: Capacity={sld_data.system_capacity_kw}kW, MPS={sld_data.modules_per_string}, Inverter={sld_data.inverter_model}")
-            except GeminiError:
-                raise
-            except Exception as e:
-                with log_container:
-                    st.warning(f"⚠️ SLD error: {str(e)[:100]}")
-                    st.code(traceback.format_exc()[:500])
-        
-        # ===== STEP 2: PV Datasheets =====
+            found = _extract_many(session, [sld], "sld", "SLD", log, use_ocr)
+            sld_data = found[0] if found else sld_data
+
+        # ===== STEP 2: PV datasheets (pick the power class shown on the SLD) =====
         progress.progress(30, text="[2/4] Processing PV Datasheets...")
-        pv_extractions: list[PVModuleExtraction] = []
-        
-        for i, pv_file in enumerate(pv_files):
-            if pv_file.get("bytes"):
-                with log_container:
-                    st.info(f"🔍 Extracting PV Datasheet {i+1}/{len(pv_files)}...")
-                try:
-                    pv_ext = run_full_extraction(
-                        pv_file["bytes"],
-                        doc_type="pv",
-                        file_name=pv_file.get("name"),
-                        use_ocr=use_ocr,
-                        ocr_timeout=75,  # prev 45s
-                    )
-                    pv_extractions.append(pv_ext)
-                    with log_container:
-                        st.success(f"  ✅ PV {i+1}: Model={pv_ext.model}, Voc={pv_ext.voc_v}V, Pmax={pv_ext.pmax_w}W, TempCoeff={pv_ext.temp_coeff_voc}")
-                except GeminiError:
-                    raise
-                except Exception as e:
-                    with log_container:
-                        st.warning(f"  ⚠️ PV {i+1} error: {str(e)[:80]}")
-        
-        # Merge PV extractions
-        pv_data = _merge_pv_extractions(pv_extractions)
-        
-        # ===== STEP 3: Inverter Datasheets =====
+        pv_list = _extract_many(session, get_multiple_uploads("pv_datasheet") or [], "pv",
+                                "PV datasheet", log, use_ocr, target_wp=sld_data.pv_module_power_w)
+        pv_data = _merge_pv_extractions(pv_list)
+
+        # ===== STEP 3: Inverter datasheets =====
         progress.progress(55, text="[3/4] Processing Inverter Datasheets...")
-        inv_extractions: list[InverterExtraction] = []
-        
-        for i, inv_file in enumerate(inv_files):
-            if inv_file.get("bytes"):
-                with log_container:
-                    st.info(f"🔍 Extracting Inverter Datasheet {i+1}/{len(inv_files)}...")
-                try:
-                    inv_ext = run_full_extraction(
-                        inv_file["bytes"],
-                        doc_type="inverter",
-                        file_name=inv_file.get("name"),
-                        use_ocr=use_ocr,
-                        ocr_timeout=75,  # prev 45s
-                    )
-                    inv_extractions.append(inv_ext)
-                    with log_container:
-                        st.success(f"  ✅ Inverter {i+1}: Model={inv_ext.model}, DC Max={inv_ext.dc_max_voltage_v}V, MPPT={inv_ext.mppt_count}")
-                except GeminiError:
-                    raise
-                except Exception as e:
-                    with log_container:
-                        st.warning(f"  ⚠️ Inverter {i+1} error: {str(e)[:80]}")
-        
-        # Merge inverter extractions
-        inverter_data = _merge_inverter_extractions(inv_extractions)
-        
-        # ===== STEP 4: Cable Sizing =====
+        inv_list = _extract_many(session, get_multiple_uploads("inverter_datasheet") or [], "inverter",
+                                 "Inverter datasheet", log, use_ocr)
+        inverter_data = _merge_inverter_extractions(inv_list)
+
+        # ===== STEP 4: Cable sizing =====
         progress.progress(75, text="[4/4] Processing Cable Sizing...")
-        
         cable_data = CableExtraction()
         extractor = CableExtractor()
-        for cable_file in cable_files:
+        for cable_file in get_multiple_uploads("cable_sizing") or []:
             parsed = extractor.extract(df=cable_file.get("df"), file_bytes=cable_file.get("bytes"))
             if parsed.ac_runs or parsed.ac_voltage_drop_percent is not None or parsed.dc_voltage_drop_percent is not None:
                 cable_data = parsed
                 if parsed.ac_runs:
                     break  # a fully parsed AC workbook wins over generic columns
-        with log_container:
-            if cable_data.ac_runs:
-                st.success(f"✅ Cables: {cable_data.notes}; worst AC path {cable_data.ac_voltage_drop_percent:.2f}%")
-            else:
-                st.success(f"✅ Cables: DC VD={cable_data.dc_voltage_drop_percent}%, AC VD={cable_data.ac_voltage_drop_percent}%")
-        
-        # ===== MERGE ALL =====
-        progress.progress(85, text="Merging extractions...")
-        
+        log.append(f"✅ Cable sizing: {cable_data.notes}")
+
+        # ===== MERGE =====
+        progress.progress(90, text="Merging extractions...")
         merged = merge_extractions(
             sld=sld_data,
             pv_module=pv_data,
             inverter=inverter_data,
             cables=cable_data,
-            location=location,
-            tmin=tmin,
-            tmax=tmax,
+            location=st.session_state.get("place", ""),
+            tmin=st.session_state.get("tmin"),
+            tmax=st.session_state.get("tmax"),
             current_wind=st.session_state.get("current_wind_speed"),
             max_wind=st.session_state.get("max_wind_speed"),
         )
-        
-        # Debug output
-        with st.expander("🔍 Debug: Final Extracted Values", expanded=True):
-            col1, col2, col3 = st.columns(3)
-            
-            with col1:
-                st.markdown("**SLD:**")
-                st.write(f"- Capacity: {sld_data.system_capacity_kw} kW")
-                st.write(f"- MPS: {sld_data.modules_per_string}")
-                st.write(f"- Inverter: {sld_data.inverter_model}")
-                st.write(f"- PV Module: {sld_data.pv_module_model}")
-                st.write(f"- Confidence: {sld_data.confidence:.1%}")
-            
-            with col2:
-                st.markdown("**PV Module:**")
-                st.write(f"- Model: {pv_data.model}")
-                st.write(f"- Voc: {pv_data.voc_v} V")
-                st.write(f"- Isc: {pv_data.isc_a} A")
-                st.write(f"- Pmax: {pv_data.pmax_w} W")
-                st.write(f"- Temp Coeff: {pv_data.temp_coeff_voc}")
-                st.write(f"- Confidence: {pv_data.confidence:.1%}")
-            
-            with col3:
-                st.markdown("**Inverter:**")
-                st.write(f"- Model: {inverter_data.model}")
-                st.write(f"- DC Max: {inverter_data.dc_max_voltage_v} V")
-                st.write(f"- MPPT Range: {inverter_data.mppt_voltage_min_v}-{inverter_data.mppt_voltage_max_v} V")
-                st.write(f"- MPPT Count: {inverter_data.mppt_count}")
-                st.write(f"- AC Power: {inverter_data.ac_rated_power_kw} kW")
-                st.write(f"- Confidence: {inverter_data.confidence:.1%}")
-            
-            st.markdown("---")
-            st.markdown("**Merged Result:**")
-            st.json({
-                "module_voc_v": merged.module_voc_v,
-                "module_isc_a": merged.module_isc_a,
-                "module_pmax_w": merged.module_pmax_w,
-                "temp_coeff_voc": merged.temp_coeff_voc,
-                "inverter_dc_max_v": merged.inverter_dc_max_voltage_v,
-                "inverter_mppt_min": merged.inverter_mppt_min_v,
-                "inverter_mppt_max": merged.inverter_mppt_max_v,
-                "modules_per_string": merged.modules_per_string,
-                "location": merged.location,
-                "tmin": merged.tmin_c,
-                "tmax": merged.tmax_c,
-            })
-        
-        set_extraction("merged", merged)
-        st.session_state["extraction_complete"] = True
-        
-        # ===== ANALYSIS =====
-        progress.progress(90, text="Running compliance analysis...")
-        
-        analysis = run_analysis_pipeline(merged)
-        
-        set_analysis_results(
-            checks=[i.to_dict() for i in analysis.issues],
-            critical=[i.to_dict() for i in analysis.issues if i.severity == Severity.CRITICAL],
-            warnings=[i.to_dict() for i in analysis.issues if i.severity == Severity.WARNING],
-            info=[i.to_dict() for i in analysis.issues if i.severity == Severity.INFO],
-            status=analysis.overall_status,
-        )
-        
-        st.session_state["calculated_values"] = analysis.calculated
-        st.session_state["top_issues"] = [i.to_dict() for i in analysis.top_issues]
-        
-        # Store standards compliance (NEW!)
-        st.session_state["standards_compliance"] = analysis.standards_compliance
-        st.session_state["overall_compliance_pct"] = analysis.overall_compliance_percent
-        
-        progress.progress(100, text="✅ Complete!")
-        
-        # Don't rerun immediately - let user see debug info
-        if st.button("View Results →", type="primary"):
-            st.rerun()
-    
-    except GeminiError as e:
+        if merged.inverter_total_ac_kw is None and merged.inverter_ac_power_kw and merged.inverter_count:
+            merged.inverter_total_ac_kw = merged.inverter_ac_power_kw * merged.inverter_count
+
+        progress.progress(100, text="✅ Documents read")
+        st.session_state["extraction_log"] = log
+        st.session_state["pending_merged"] = merged
+        st.rerun()
+
+    except Exception as e:  # noqa: BLE001 - surfaced to the user with a trace
         progress.empty()
-        st.error(f"❌ {e}")
-    except Exception as e:
-        progress.empty()
-        st.error(f"❌ Analysis failed: {str(e)}")
+        logger.exception("Extraction failed")
+        st.error(f"❌ Extraction failed: {str(e)}")
         st.code(traceback.format_exc())
+
+
+# -------------------------------------------------------------------
+# Confirmation step: every value is shown, editable, before the review runs
+# -------------------------------------------------------------------
+_REQUIRED = {"module_voc_v": "Module Voc", "modules_per_string": "Modules per string",
+             "inverter_dc_max_voltage_v": "Inverter DC max voltage", "tmin_c": "Design Tmin"}
+
+
+def _num(label: str, value, key: str, step: float = 0.1, fmt: str = "%.2f", required: bool = False):
+    shown = f"{label} *" if required else label
+    return st.number_input(shown, value=value, step=step, format=fmt, key=key,
+                           placeholder="Not found in documents" if value is None else None)
+
+
+def _int(label: str, value, key: str, required: bool = False):
+    shown = f"{label} *" if required else label
+    return st.number_input(shown, value=int(value) if value is not None else None, step=1, format="%d",
+                           key=key, min_value=0,
+                           placeholder="Not found in documents" if value is None else None)
+
+
+def _render_confirm_step():
+    merged: MergedExtraction = st.session_state["pending_merged"]
+    st.markdown("### Confirm design values")
+    st.caption("Values read from your documents. Check them, fill any blanks, then run the review. "
+               "Fields marked * are needed for the voltage checks.")
+
+    missing = [name for f, name in _REQUIRED.items() if getattr(merged, f) is None]
+    if missing:
+        st.warning("Not found in the documents: " + ", ".join(missing))
+
+    tc_pct = merged.temp_coeff_voc * 100 if merged.temp_coeff_voc is not None else merged.temp_coeff_voc_raw
+
+    with st.form("confirm_values"):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown("**PV module**")
+            module_model = st.text_input("Model", value=merged.module_model or "", key="cf_module_model")
+            pmax = _num("Pmax (W)", merged.module_pmax_w, "cf_pmax", step=5.0, fmt="%.0f")
+            voc = _num("Voc (V)", merged.module_voc_v, "cf_voc", required=True)
+            vmp = _num("Vmp (V)", merged.module_vmp_v, "cf_vmp")
+            isc = _num("Isc (A)", merged.module_isc_a, "cf_isc")
+            tc = _num("Voc temp. coefficient (%/°C)", tc_pct, "cf_tc", step=0.01, fmt="%.3f")
+        with c2:
+            st.markdown("**Inverter**")
+            inverter_model = st.text_input("Model", value=merged.inverter_model or "", key="cf_inv_model")
+            vmax = _num("DC max voltage (V)", merged.inverter_dc_max_voltage_v, "cf_vmax", step=50.0,
+                        fmt="%.0f", required=True)
+            mppt_min = _num("MPPT min (V)", merged.inverter_mppt_min_v, "cf_mppt_min", step=10.0, fmt="%.0f")
+            mppt_max = _num("MPPT max (V)", merged.inverter_mppt_max_v, "cf_mppt_max", step=10.0, fmt="%.0f")
+            inv_count = _int("Number of inverters", merged.inverter_count, "cf_inv_count")
+            total_ac = _num("Total inverter AC power (kW)", merged.inverter_total_ac_kw, "cf_total_ac",
+                            step=10.0, fmt="%.1f")
+        with c3:
+            st.markdown("**Array and site**")
+            mps = _int("Modules per string", merged.modules_per_string, "cf_mps", required=True)
+            strings = _int("Total strings", merged.total_strings, "cf_strings")
+            capacity = _num("DC capacity (kWp)", merged.system_capacity_kw, "cf_capacity", step=10.0, fmt="%.1f")
+            tmin = _num("Design Tmin (°C)", merged.tmin_c, "cf_tmin", step=0.5, fmt="%.1f", required=True)
+            tmax = _num("Design Tmax (°C)", merged.tmax_c, "cf_tmax", step=0.5, fmt="%.1f")
+
+        submitted = st.form_submit_button("Run design review →", type="primary", use_container_width=True)
+
+    with st.expander("Extraction details", expanded=False):
+        for line in st.session_state.get("extraction_log", []):
+            st.write(line)
+        sources = st.session_state.get("extraction_sources", {})
+        if sources:
+            st.caption("Read with: " + ", ".join(f"{doc}: {src}" for doc, src in sources.items()))
+        if merged.ac_cable_runs:
+            st.caption(f"AC cable workbook: {len(merged.ac_cable_runs)} runs at {merged.ac_operating_voltage_v:.0f} V")
+
+    if st.button("↺ Read documents again", use_container_width=True):
+        st.session_state["pending_merged"] = None
+        st.rerun()
+
+    if submitted:
+        confirmed = replace(
+            merged,
+            module_model=module_model.strip() or None,
+            module_pmax_w=pmax, module_voc_v=voc, module_vmp_v=vmp, module_isc_a=isc,
+            temp_coeff_voc=None, temp_coeff_voc_raw=tc,
+            inverter_model=inverter_model.strip() or None,
+            inverter_dc_max_voltage_v=vmax, inverter_mppt_min_v=mppt_min, inverter_mppt_max_v=mppt_max,
+            inverter_count=int(inv_count) if inv_count is not None else None,
+            inverter_total_ac_kw=total_ac,
+            modules_per_string=int(mps) if mps is not None else None,
+            total_strings=int(strings) if strings is not None else None,
+            system_capacity_kw=capacity, tmin_c=tmin, tmax_c=tmax,
+        )
+        _run_analysis(validate_extraction(confirmed))
+        st.rerun()
+
+
+def _run_analysis(merged: MergedExtraction) -> None:
+    """Run the compliance analysis on confirmed values and store the results."""
+    set_extraction("merged", merged)
+    analysis = run_analysis_pipeline(merged)
+    set_analysis_results(
+        checks=[i.to_dict() for i in analysis.issues],
+        critical=[i.to_dict() for i in analysis.issues if i.severity == Severity.CRITICAL],
+        warnings=[i.to_dict() for i in analysis.issues if i.severity == Severity.WARNING],
+        info=[i.to_dict() for i in analysis.issues if i.severity == Severity.INFO],
+        status=analysis.overall_status,
+    )
+    st.session_state["calculated_values"] = analysis.calculated
+    st.session_state["top_issues"] = [i.to_dict() for i in analysis.top_issues]
+    st.session_state["standards_compliance"] = analysis.standards_compliance
+    st.session_state["overall_compliance_pct"] = analysis.overall_compliance_percent
+    st.session_state["extraction_complete"] = True
+    st.session_state["pending_merged"] = None
 
 
 def _merge_pv_extractions(extractions: list) -> PVModuleExtraction:

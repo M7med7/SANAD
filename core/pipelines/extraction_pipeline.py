@@ -184,6 +184,7 @@ class SLDExtraction:
     inverter_dc_max_voltage_v: Optional[float] = None
     inverter_count: Optional[int] = None
     inverter_capacity_kw: Optional[float] = None
+    inverter_total_ac_kw: Optional[float] = None  # sum over mixed inverter sizes
     inverters: List[InverterInfo] = field(default_factory=list)
     modules_per_string: Optional[int] = None
     strings_per_mppt: Optional[int] = None
@@ -274,8 +275,9 @@ class MergedExtraction:
     inverter_dc_max_voltage_v: Optional[float] = None
     inverter_mppt_min_v: Optional[float] = None
     inverter_mppt_max_v: Optional[float] = None
-    inverter_ac_power_kw: Optional[float] = None
+    inverter_ac_power_kw: Optional[float] = None  # one unit
     inverter_count: Optional[int] = None
+    inverter_total_ac_kw: Optional[float] = None  # whole plant, handles mixed sizes
     mppt_count: Optional[int] = None
     
     # String Configuration
@@ -1022,7 +1024,9 @@ def merge_extractions(
         or getattr(inverter, "mppt_max_v", None)
     )
     merged.inverter_ac_power_kw = getattr(inverter, "ac_rated_power_kw", None) or getattr(inverter, "ac_power_kw", None) or getattr(sld, "inverter_capacity_kw", None)
-    merged.inverter_count = getattr(inverter, "count", None) or getattr(sld, "inverter_count", None)
+    # The SLD describes the whole plant; a datasheet describes one unit.
+    merged.inverter_count = getattr(sld, "inverter_count", None) or getattr(inverter, "count", None)
+    merged.inverter_total_ac_kw = getattr(sld, "inverter_total_ac_kw", None)
     merged.mppt_count = getattr(inverter, "mppt_count", None) or getattr(sld, "mppt_count", None)
 
     # --- String configuration (prefer SLD) ---

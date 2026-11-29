@@ -495,7 +495,8 @@ class AnalysisEngine:
         """DC/AC ratio against the 1.0–1.3 design band."""
         dc_power = data.system_capacity_kw
         inverter_count = data.inverter_count or 1
-        ac_power = data.inverter_ac_power_kw * inverter_count if data.inverter_ac_power_kw else None
+        ac_power = getattr(data, "inverter_total_ac_kw", None) or (
+            data.inverter_ac_power_kw * inverter_count if data.inverter_ac_power_kw else None)
 
         if not dc_power or not ac_power:
             self._add_check("SEC_BEST", StandardCheck(
