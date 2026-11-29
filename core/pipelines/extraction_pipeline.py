@@ -11,14 +11,17 @@ import re
 import json
 import logging
 import warnings
-import time
-import base64
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 import fitz  # PyMuPDF
+import pandas as pd
 from PIL import Image
+
+from core.gemini_client import GeminiError, generate as gemini_generate, get_api_key
+from core.models import CableRun
+from core.pv_calcs import normalize_voc_temp_coeff
 
 # Suppress noisy logs
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "1"
@@ -225,6 +228,7 @@ class InverterExtraction:
     mppt_voltage_min_v: Optional[float] = None
     mppt_voltage_max_v: Optional[float] = None
     mppt_count: Optional[int] = None
+    count: Optional[int] = None  # number of inverters of this model, if stated
     strings_per_mppt: Optional[int] = None
     ac_rated_power_kw: Optional[float] = None
     max_efficiency: Optional[float] = None
@@ -241,6 +245,8 @@ class CableExtraction:
     dc_voltage_drop_percent: Optional[float] = None
     ac_voltage_drop_percent: Optional[float] = None
     total_voltage_drop_percent: Optional[float] = None
+    ac_runs: List[CableRun] = field(default_factory=list)
+    ac_operating_voltage_v: Optional[float] = None
     confidence: float = 0.0
     notes: str = ""
 
@@ -285,7 +291,12 @@ class MergedExtraction:
     ac_cable_size_mm2: Optional[float] = None
     dc_voltage_drop_percent: Optional[float] = None
     ac_voltage_drop_percent: Optional[float] = None
-    
+    ac_cable_runs: List[CableRun] = field(default_factory=list)
+    ac_operating_voltage_v: Optional[float] = None
+
+    # Raw coefficient as extracted, kept so the UI can flag a rejected value
+    temp_coeff_voc_raw: Optional[float] = None
+
     # Metadata
     confidence: float = 0.0
     notes: str = ""
@@ -297,32 +308,11 @@ class MergedExtraction:
 class GeminiVisionExtractor:
     """Uses Google Gemini for document extraction."""
     
-    def __init__(self, model: str | None = None):
-        """
-        Model priority (fallback if a model fails at runtime):
-        1) explicit `model` argument
-        2) env `GEMINI_MODEL`
-        3) gemini-2.5-pro (robust, widely available)
-        4) gemini-1.5-pro (stable legacy)
-        5) gemini-1.5-flash (budget fallback)
-        """
-        env_model = os.getenv("GEMINI_MODEL")
-        preferred = [model, env_model, "gemini-2.5-pro", "gemini-1.5-pro", "gemini-1.5-flash"]
-        self.model_candidates = [m for m in preferred if m]
-        self.model = self.model_candidates[0]
-        self._client = None
-        logger.info(f"GeminiVisionExtractor initialized with model priority: {self.model_candidates}")
-    
-    def _get_client(self):
-        if self._client is None:
-            api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-            if not api_key:
-                raise ValueError("No GOOGLE_API_KEY found in environment")
-            
-            from google import genai
-            self._client = genai.Client(api_key=api_key)
-        return self._client
-    
+    def __init__(self) -> None:
+        """Model selection lives in core.gemini_client (resolved against the live model list)."""
+        if not get_api_key():
+            raise GeminiError("GOOGLE_API_KEY is not set. Add it to .env or the app's secrets.")
+
     def _pdf_to_images(self, pdf_bytes: bytes, dpi: int = 200, max_pages: int = 3) -> List[bytes]:
         """Convert PDF to PNG images."""
         images = []
@@ -421,53 +411,14 @@ class GeminiVisionExtractor:
         except (ValueError, TypeError):
             return None
     
-    def _call_gemini(self, prompt: str, images: List[bytes] = None) -> str:
-        """Call Gemini API with optional images, retries, and model fallback."""
+    def _call_gemini(self, prompt: str, images: Optional[List[bytes]] = None) -> str:
+        """Call Gemini with optional page images. Raises GeminiError on hard failures."""
         from google.genai import types
 
-        contents = []
-        if images:
-            for img_bytes in images:
-                contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/png"))
+        contents: list = [types.Part.from_bytes(data=b, mime_type="image/png") for b in (images or [])]
         contents.append(prompt)
+        return gemini_generate(contents)
 
-        max_retries = 3
-
-        for model_name in self.model_candidates:
-            self.model = model_name
-            client = self._get_client()
-
-            for attempt in range(max_retries):
-                try:
-                    logger.info(f"Calling Gemini model: {self.model} (attempt {attempt + 1})")
-                    response = client.models.generate_content(
-                        model=self.model,
-                        contents=contents,
-                    )
-                    result = response.text
-                    logger.info(f"Gemini response length: {len(result)} chars")
-                    return result
-                    
-                except Exception as e:
-                    error_str = str(e)
-                    
-                    if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
-                        wait_time = 35
-                        if attempt < max_retries - 1:
-                            logger.warning(f"Rate limited. Waiting {wait_time}s before retry (model={self.model})...")
-                            time.sleep(wait_time)
-                            continue
-                        else:
-                            logger.error(f"Rate limit exceeded after {max_retries} attempts (model={self.model})")
-                    else:
-                        logger.error(f"Gemini API error (model={self.model}): {e}")
-                # try next model after retries fail
-            logger.info(f"Falling back to next model after failures: {self.model}")
-
-        return ""
-        
-        return ""
-    
     def extract_sld(self, pdf_bytes: bytes, file_name: str | None = None) -> SLDExtraction:
         """Extract data from SLD using Gemini."""
         result = SLDExtraction()
@@ -573,6 +524,8 @@ Return ONLY valid JSON:
             
             logger.info(f"SLD extraction complete: {result.inverter_model}, {result.modules_per_string} MPS")
             
+        except GeminiError:
+            raise
         except Exception as e:
             result.notes = f"Extraction error: {str(e)}"
             result.confidence = 0.0
@@ -676,6 +629,8 @@ Return ONLY valid JSON:
             
             logger.info(f"PV extraction complete: {result.model}, Voc={result.voc_v}V")
             
+        except GeminiError:
+            raise
         except Exception as e:
             result.notes = f"Extraction error: {str(e)}"
             logger.error(f"PV extraction failed: {e}")
@@ -761,6 +716,8 @@ Return ONLY valid JSON:
 
             logger.info(f"Inverter extraction complete: {result.model}, DC Max={result.dc_max_voltage_v}V")
             
+        except GeminiError:
+            raise
         except Exception as e:
             result.notes = f"Extraction error: {str(e)}"
             logger.error(f"Inverter extraction failed: {e}")
@@ -772,57 +729,69 @@ Return ONLY valid JSON:
 # Cable Extractor (Excel)
 # -------------------------------------------------------------------
 class CableExtractor:
-    """Extracts data from cable sizing Excel files."""
-    
-    def extract(self, df) -> CableExtraction:
+    """Extracts voltage-drop data from cable sizing Excel files."""
+
+    def extract(self, df=None, file_bytes: Optional[bytes] = None) -> CableExtraction:
+        """
+        Prefer the structured AC workbook parser (per-run, recomputed VD);
+        fall back to scanning generic "voltage drop" columns of `df`.
+        """
         result = CableExtraction()
-        
-        if df is None or (hasattr(df, 'empty') and df.empty):
-            result.notes = "No DataFrame provided"
+        if file_bytes:
+            try:
+                from core.parsers.ac_cable_sizing import parse_ac_cable_workbook
+
+                runs, voltage = parse_ac_cable_workbook(file_bytes)
+                result.ac_runs = runs
+                result.ac_operating_voltage_v = voltage
+                result.ac_voltage_drop_percent = _worst_ac_path_vd(runs)
+                result.total_voltage_drop_percent = result.ac_voltage_drop_percent
+                result.confidence = 0.9
+                result.notes = f"Parsed {len(runs)} AC runs at {voltage:.0f} V"
+                return result
+            except ValueError as exc:
+                logger.info("Structured cable parse not applicable: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - fall back to the generic scan
+                logger.warning("Structured cable parse failed: %s", exc)
+
+        if df is None or (hasattr(df, "empty") and df.empty):
+            result.notes = result.notes or "No cable sizing data provided"
             return result
-        
+
         try:
+            df = df.copy()
             df.columns = [str(c) for c in df.columns]
-            
             for col in df.columns:
                 col_lower = col.lower()
-                # DC patterns
-                if ("dc" in col_lower and "voltage" in col_lower and "drop" in col_lower) or re.search(r"(vd|Δv).*dc", col_lower):
-                    vals = df[col].dropna()
-                    if len(vals) > 0:
-                        result.dc_voltage_drop_percent = float(vals.max())
-                
-                # AC patterns
-                if ("ac" in col_lower and "voltage" in col_lower and "drop" in col_lower) or re.search(r"(vd|Δv).*ac", col_lower):
-                    vals = df[col].dropna()
-                    if len(vals) > 0:
-                        result.ac_voltage_drop_percent = float(vals.max())
-                
-                # Generic percentage column
-                if "vd%" in col_lower or "voltage drop(%)" in col_lower or "voltage drop %" in col_lower:
-                    vals = df[col].dropna()
-                    if len(vals) > 0:
-                        max_vd = float(vals.max())
-                        if result.ac_voltage_drop_percent is None and result.dc_voltage_drop_percent is None:
-                            result.ac_voltage_drop_percent = max_vd
-            
-            if result.dc_voltage_drop_percent and result.ac_voltage_drop_percent:
-                result.total_voltage_drop_percent = (
-                    result.dc_voltage_drop_percent + result.ac_voltage_drop_percent
-                )
-            elif result.ac_voltage_drop_percent:
-                result.total_voltage_drop_percent = result.ac_voltage_drop_percent
-            elif result.dc_voltage_drop_percent:
-                result.total_voltage_drop_percent = result.dc_voltage_drop_percent
-            
-            result.confidence = 0.8 if (result.ac_voltage_drop_percent or result.dc_voltage_drop_percent) else 0.3
-            result.notes = "Extracted from Excel"
-            
-        except Exception as e:
-            result.notes = f"Extraction error: {str(e)}"
-            logger.error(f"Cable extraction failed: {e}")
-        
+                is_vd = "voltage drop" in col_lower or "vd%" in col_lower or "vd (%)" in col_lower
+                if not is_vd:
+                    continue
+                vals = pd.to_numeric(df[col], errors="coerce").dropna()
+                if vals.empty:
+                    continue
+                worst = float(vals.max())
+                if re.search(r"\bdc\b", col_lower):
+                    result.dc_voltage_drop_percent = max(worst, result.dc_voltage_drop_percent or 0.0)
+                else:
+                    result.ac_voltage_drop_percent = max(worst, result.ac_voltage_drop_percent or 0.0)
+
+            parts = [v for v in (result.dc_voltage_drop_percent, result.ac_voltage_drop_percent) if v is not None]
+            result.total_voltage_drop_percent = sum(parts) if parts else None
+            result.confidence = 0.6 if parts else 0.2
+            result.notes = "Generic voltage-drop columns" if parts else "No voltage-drop columns found"
+        except Exception as exc:  # noqa: BLE001 - reported in notes and logs
+            result.notes = f"Extraction error: {exc}"
+            logger.error("Cable extraction failed: %s", exc)
         return result
+
+
+def _worst_ac_path_vd(runs: List[CableRun]) -> Optional[float]:
+    """Largest cumulative inverter → combiner → MDB voltage drop (workbook values)."""
+    feeder = {r.source: r.stated_vd_pct for r in runs if r.segment == "combiner_to_mdb"}
+    paths = [r.stated_vd_pct + feeder.get(r.target, 0.0) for r in runs if r.segment == "inverter_to_combiner"]
+    if paths:
+        return max(paths)
+    return max((r.stated_vd_pct for r in runs), default=None)
 
 
 # -------------------------------------------------------------------
@@ -906,33 +875,13 @@ class OCRExtractor:
 class AIMergeEngine:
     """Merges OCR and Vision results using AI."""
     
-    def __init__(self, model: str = "gemini-2.5-flash"):
-        self.model = model
-        self._client = None
-    
-    def _get_client(self):
-        if self._client is None:
-            api_key = os.getenv("GOOGLE_API_KEY")
-            if api_key:
-                from google import genai
-                self._client = genai.Client(api_key=api_key)
-        return self._client
-    
     def _call_ai(self, prompt: str) -> str:
-        client = self._get_client()
-        if not client:
-            return ""
-        
         try:
-            response = client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-            )
-            return response.text
-        except Exception as e:
-            logger.error(f"AI merge error: {e}")
+            return gemini_generate([prompt])
+        except GeminiError as exc:
+            logger.error("AI merge skipped: %s", exc)
             return ""
-    
+
     def _parse_json(self, text: str) -> dict:
         json_match = re.search(r'```json\s*(.*?)\s*```', text, re.DOTALL)
         if json_match:
@@ -995,19 +944,10 @@ Merge these sources. Return JSON:
 # Validation Function
 # -------------------------------------------------------------------
 def validate_extraction(merged: MergedExtraction) -> MergedExtraction:
-    """Validate and fix common extraction errors."""
-    
-    if merged.temp_coeff_voc is not None:
-        tc = merged.temp_coeff_voc
-        
-        if tc > 0:
-            tc = -abs(tc)
-        
-        if abs(tc) > 1:
-            tc = tc / 100.0
-        
-        merged.temp_coeff_voc = tc
-    
+    """Normalise the Voc temperature coefficient to negative 1/°C (or None if implausible)."""
+    raw = merged.temp_coeff_voc_raw if merged.temp_coeff_voc_raw is not None else merged.temp_coeff_voc
+    merged.temp_coeff_voc_raw = raw
+    merged.temp_coeff_voc = normalize_voc_temp_coeff(raw, merged.module_voc_v)
     return merged
 
 
@@ -1049,23 +989,18 @@ def merge_extractions(
     merged.module_vmp_v = getattr(pv_module, "vmp_v", None) or getattr(pv_module, "module_vmp_v", None)
     merged.module_imp_a = getattr(pv_module, "imp_a", None) or getattr(pv_module, "module_imp_a", None)
 
-    # temperature coefficient: support both naming conventions
+    # temperature coefficient: keep the raw value; validate_extraction normalises it once
     temp_coeff = None
     for name in ("temp_coeff_voc", "temp_coeff_voc_percent_c", "temp_coeff"):
         temp_coeff = getattr(pv_module, name, None)
         if temp_coeff is not None:
             break
-    # normalize percent -> decimal if looks like percent (e.g. -0.29)
-    if temp_coeff is not None:
-        try:
-            tc = float(temp_coeff)
-            if abs(tc) > 0.05:  # likely given as percent like -0.29
-                tc = tc / 100.0
-            merged.temp_coeff_voc = tc
-        except Exception:
-            merged.temp_coeff_voc = None
-    else:
-        merged.temp_coeff_voc = getattr(sld, "temp_coeff_voc", None)
+    if temp_coeff is None:
+        temp_coeff = getattr(sld, "temp_coeff_voc", None)
+    try:
+        merged.temp_coeff_voc_raw = float(temp_coeff) if temp_coeff is not None else None
+    except (TypeError, ValueError):
+        merged.temp_coeff_voc_raw = None
 
     # --- Inverter ---
     merged.inverter_model = getattr(inverter, "model", None) or getattr(sld, "inverter_model", None)
@@ -1088,7 +1023,7 @@ def merge_extractions(
     )
     merged.inverter_ac_power_kw = getattr(inverter, "ac_rated_power_kw", None) or getattr(inverter, "ac_power_kw", None) or getattr(sld, "inverter_capacity_kw", None)
     merged.inverter_count = getattr(inverter, "count", None) or getattr(sld, "inverter_count", None)
-    merged.mppt_count = getattr(inverter, "mppt_count", None) or getattr(sld, "mppt_count", None) or getattr(sld, "inverter_count", None)
+    merged.mppt_count = getattr(inverter, "mppt_count", None) or getattr(sld, "mppt_count", None)
 
     # --- String configuration (prefer SLD) ---
     merged.modules_per_string = getattr(sld, "modules_per_string", None) or getattr(pv_module, "modules_per_string", None) or getattr(pv_module, "mps", None)
@@ -1100,18 +1035,19 @@ def merge_extractions(
     merged.ac_cable_size_mm2 = getattr(cables, "ac_cable_size_mm2", None) or getattr(sld, "ac_cable_size_mm2", None)
     merged.dc_voltage_drop_percent = getattr(cables, "dc_voltage_drop_percent", None) or getattr(cables, "dc_voltage_drop_pct", None)
     merged.ac_voltage_drop_percent = getattr(cables, "ac_voltage_drop_percent", None) or getattr(cables, "ac_voltage_drop_pct", None)
+    merged.ac_cable_runs = list(getattr(cables, "ac_runs", None) or [])
+    merged.ac_operating_voltage_v = getattr(cables, "ac_operating_voltage_v", None)
 
-    # --- System capacity fallback ---
-    # prefer SLD system capacity, else try PV/module * total modules, else inverter AC power
+    # --- DC system capacity ---
+    # SLD value first, else module Pmax × module count. Never fall back to the
+    # inverter AC rating: that makes the DC/AC ratio meaningless.
     merged.system_capacity_kw = getattr(sld, "system_capacity_kw", None)
-    if merged.system_capacity_kw is None:
-        if merged.module_pmax_w and getattr(merged, "total_strings", None):
-            try:
-                merged.system_capacity_kw = (merged.module_pmax_w * (getattr(sld, "total_modules", merged.total_strings * (merged.modules_per_string or 0)))) / 1000.0
-            except Exception:
-                merged.system_capacity_kw = None
-    if merged.system_capacity_kw is None:
-        merged.system_capacity_kw = merged.inverter_ac_power_kw
+    if merged.system_capacity_kw is None and merged.module_pmax_w:
+        total_modules = getattr(sld, "total_modules", None)
+        if not total_modules and merged.total_strings and merged.modules_per_string:
+            total_modules = merged.total_strings * merged.modules_per_string
+        if total_modules:
+            merged.system_capacity_kw = merged.module_pmax_w * total_modules / 1000.0
 
     # confidence: average of source confidences where available
     confs = []
@@ -1133,12 +1069,10 @@ def merge_extractions(
             notes.append(n)
     merged.notes = " | ".join(notes) if notes else ""
 
-    # Final validation fixes (common issues)
-    # ensure temp coeff decimal form
-    if merged.temp_coeff_voc is not None and abs(merged.temp_coeff_voc) > 0.05:
-        merged.temp_coeff_voc = merged.temp_coeff_voc / 100.0
+    return validate_extraction(merged)
 
-    return merged
+
+# ---    return merged
 
 
 # -------------------------------------------------------------------
@@ -1155,10 +1089,9 @@ def run_full_extraction(
     Run extraction using Gemini Vision.
     """
     # Check API key
-    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("GOOGLE_API_KEY not found. Please set it in .env file")
-    
+    if not get_api_key():
+        raise GeminiError("GOOGLE_API_KEY is not set. Add it to .env or the app's secrets.")
+
     extractor = GeminiVisionExtractor()
     logger.info("Using Gemini for extraction")
     

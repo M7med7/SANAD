@@ -31,6 +31,7 @@ from core.state import (
 from core.pipelines.extraction_pipeline import (
     MergedExtraction,
     run_full_extraction,
+    CableExtraction,
     CableExtractor,
     merge_extractions,
     SLDExtraction,
@@ -41,6 +42,7 @@ from core.pipelines.analysis_pipeline import (
     run_analysis_pipeline,
     Severity,
 )
+from core.gemini_client import GeminiError, get_api_key
 from core.pipelines.bom_builder import build_bom_from_extraction
 from core.pipelines.bom_generator import generate_bom_file
 
@@ -125,18 +127,14 @@ def _run_extraction_with_progress(use_ocr: bool = False):
         cable_files = get_multiple_uploads("cable_sizing") or []
         
         location = st.session_state.get("place", "")
-        tmin = st.session_state.get("tmin", 0)
-        tmax = st.session_state.get("tmax", 50)
+        tmin = st.session_state.get("tmin")
+        tmax = st.session_state.get("tmax")
         
-        # Check API key
-        api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            st.error("❌ GOOGLE_API_KEY not found in .env file!")
-            st.code("Add to .env file:\nGOOGLE_API_KEY=your_key_here")
+        # Check API key (never echo any part of it to the page)
+        if not get_api_key():
+            st.error("❌ GOOGLE_API_KEY is not configured.")
+            st.caption("Locally: add GOOGLE_API_KEY to .env. On Streamlit Cloud: add it under App settings → Secrets.")
             return
-        
-        with log_container:
-            st.info(f"🔑 API Key: {api_key[:8]}...{api_key[-4:]}")
         
         # ===== STEP 1: SLD =====
         progress.progress(10, text="[1/4] Processing SLD...")
@@ -155,6 +153,8 @@ def _run_extraction_with_progress(use_ocr: bool = False):
                 )
                 with log_container:
                     st.success(f"✅ SLD: Capacity={sld_data.system_capacity_kw}kW, MPS={sld_data.modules_per_string}, Inverter={sld_data.inverter_model}")
+            except GeminiError:
+                raise
             except Exception as e:
                 with log_container:
                     st.warning(f"⚠️ SLD error: {str(e)[:100]}")
@@ -179,6 +179,8 @@ def _run_extraction_with_progress(use_ocr: bool = False):
                     pv_extractions.append(pv_ext)
                     with log_container:
                         st.success(f"  ✅ PV {i+1}: Model={pv_ext.model}, Voc={pv_ext.voc_v}V, Pmax={pv_ext.pmax_w}W, TempCoeff={pv_ext.temp_coeff_voc}")
+                except GeminiError:
+                    raise
                 except Exception as e:
                     with log_container:
                         st.warning(f"  ⚠️ PV {i+1} error: {str(e)[:80]}")
@@ -205,6 +207,8 @@ def _run_extraction_with_progress(use_ocr: bool = False):
                     inv_extractions.append(inv_ext)
                     with log_container:
                         st.success(f"  ✅ Inverter {i+1}: Model={inv_ext.model}, DC Max={inv_ext.dc_max_voltage_v}V, MPPT={inv_ext.mppt_count}")
+                except GeminiError:
+                    raise
                 except Exception as e:
                     with log_container:
                         st.warning(f"  ⚠️ Inverter {i+1} error: {str(e)[:80]}")
@@ -215,18 +219,19 @@ def _run_extraction_with_progress(use_ocr: bool = False):
         # ===== STEP 4: Cable Sizing =====
         progress.progress(75, text="[4/4] Processing Cable Sizing...")
         
-        combined_df = None
+        cable_data = CableExtraction()
+        extractor = CableExtractor()
         for cable_file in cable_files:
-            df = cable_file.get("df")
-            if df is not None and not df.empty:
-                if combined_df is None:
-                    combined_df = df
-                else:
-                    combined_df = pd.concat([combined_df, df], ignore_index=True)
-        
-        cable_data = CableExtractor().extract(combined_df)
+            parsed = extractor.extract(df=cable_file.get("df"), file_bytes=cable_file.get("bytes"))
+            if parsed.ac_runs or parsed.ac_voltage_drop_percent is not None or parsed.dc_voltage_drop_percent is not None:
+                cable_data = parsed
+                if parsed.ac_runs:
+                    break  # a fully parsed AC workbook wins over generic columns
         with log_container:
-            st.success(f"✅ Cables: DC VD={cable_data.dc_voltage_drop_percent}%, AC VD={cable_data.ac_voltage_drop_percent}%")
+            if cable_data.ac_runs:
+                st.success(f"✅ Cables: {cable_data.notes}; worst AC path {cable_data.ac_voltage_drop_percent:.2f}%")
+            else:
+                st.success(f"✅ Cables: DC VD={cable_data.dc_voltage_drop_percent}%, AC VD={cable_data.ac_voltage_drop_percent}%")
         
         # ===== MERGE ALL =====
         progress.progress(85, text="Merging extractions...")
@@ -318,6 +323,9 @@ def _run_extraction_with_progress(use_ocr: bool = False):
         if st.button("View Results →", type="primary"):
             st.rerun()
     
+    except GeminiError as e:
+        progress.empty()
+        st.error(f"❌ {e}")
     except Exception as e:
         progress.empty()
         st.error(f"❌ Analysis failed: {str(e)}")
@@ -491,7 +499,7 @@ def _render_extracted_data(merged: MergedExtraction):
         st.text(f"Voc: {merged.module_voc_v}V" if merged.module_voc_v else "Voc: N/A")
         st.text(f"Isc: {merged.module_isc_a}A" if merged.module_isc_a else "Isc: N/A")
         st.text(f"Vmp: {merged.module_vmp_v}V" if merged.module_vmp_v else "Vmp: N/A")
-        st.text(f"Temp Coeff: {merged.temp_coeff_voc}%/°C" if merged.temp_coeff_voc else "Temp Coeff: N/A")
+        st.text(f"Temp Coeff: {merged.temp_coeff_voc * 100:.3f} %/°C" if merged.temp_coeff_voc else "Temp Coeff: N/A")
     
     with col2:
         st.markdown("#### Inverter")

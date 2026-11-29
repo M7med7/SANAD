@@ -7,11 +7,30 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional, Dict, Any
+from typing import Any, Dict, List, Optional, Tuple
 
+from core.models import CableRun
 from core.pipelines.extraction_pipeline import MergedExtraction
+from core.pv_calcs import (
+    DEFAULT_VMP_COEFF,
+    DEFAULT_VOC_COEFF,
+    STC_TEMP_C,
+    cell_temperature,
+    clipping_share,
+    max_modules_per_string,
+    module_design_load_pa,
+    voltage_at_temp,
+    wind_dynamic_pressure_pa,
+)
 
 logger = logging.getLogger(__name__)
+
+# Voltage-drop limits (percent of nominal voltage)
+DC_VD_LIMIT_PCT = 3.0
+AC_VD_LIMIT_INV_PCT = 3.0      # inverter → combiner
+AC_VD_LIMIT_FEEDER_PCT = 1.5   # combiner → MDB
+TOTAL_VD_LIMIT_PCT = 5.0
+MODULE_REAR_TEST_LOAD_PA = 2400.0  # typical datasheet rear (suction) test load
 
 
 class Severity(str, Enum):
@@ -256,405 +275,405 @@ class AnalysisEngine:
             top_issues=top_issues,
         )
     
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _issue(self, severity: Severity, title: str, description: str, **kw: Any) -> None:
+        self.issues.append(Issue(severity=severity, title=title, description=description, **kw))
+
+    def _voc_coeff(self, data: MergedExtraction) -> Tuple[float, bool]:
+        """Return (coefficient in 1/°C, used_default)."""
+        coeff = data.temp_coeff_voc
+        if coeff is not None:
+            return coeff, False
+        raw = getattr(data, "temp_coeff_voc_raw", None)
+        if raw is not None:
+            self._issue(
+                Severity.WARNING,
+                "Implausible Voc Temperature Coefficient",
+                f"Extracted value {raw} is outside -0.10…-0.60 %/°C and was not used",
+                actual_value=str(raw),
+                required_value="-0.10 to -0.60 %/°C",
+                impact="Cold-weather voltage computed with a typical default instead",
+                recommendation="Check the module datasheet and confirm the Voc coefficient",
+                reference="IEC 61215 / module datasheet",
+                priority_score=65,
+            )
+        else:
+            self._issue(
+                Severity.INFO,
+                "Voc Temperature Coefficient Not Found",
+                f"Using typical value {DEFAULT_VOC_COEFF * 100:.2f} %/°C",
+                recommendation="Upload the module datasheet to use its actual coefficient",
+                reference="Module datasheet",
+                priority_score=20,
+            )
+        return DEFAULT_VOC_COEFF, True
+
+    # ------------------------------------------------------------------
+    # IEC 62548: maximum string voltage at the coldest expected temperature
+    # ------------------------------------------------------------------
     def _check_string_voltage(self, data: MergedExtraction) -> None:
-        """Check string Voc at minimum temperature vs inverter max."""
+        """String Voc at Tmin vs inverter DC max (IEC 62548 §7.3 / NEC 690.7)."""
         voc = data.module_voc_v
-        temp_coeff = data.temp_coeff_voc
         mps = data.modules_per_string
         inv_vmax = data.inverter_dc_max_voltage_v
         tmin = data.tmin_c
-        
-        # Check if we have required data
-        if not all([voc, mps, inv_vmax, tmin is not None]):
+
+        missing = [n for n, v in (("module Voc", voc), ("modules per string", mps),
+                                   ("inverter DC max", inv_vmax), ("Tmin", tmin)) if v is None]
+        if missing:
             self._add_check("IEC_62548", StandardCheck(
                 name="String Voltage at Tmin",
                 description="Insufficient data for voltage check",
                 status="NOT_CHECKED",
-                details="Missing Voc, MPS, inverter max, or Tmin",
+                details="Missing: " + ", ".join(missing),
             ))
             return
-        
-        # Use default temp_coeff if not provided (-0.29%/°C typical for Si)
-        if temp_coeff is None:
-            temp_coeff = -0.29
-            logger.info("Using default temp coefficient: -0.29%/°C")
-        
-        # IMPORTANT: Normalize temp coefficient to decimal form
-        # Input could be: -0.29 (percent) or -0.0029 (decimal)
-        if temp_coeff > 0:
-            temp_coeff = -temp_coeff  # Should be negative
-        
-        # If value is like -0.29, convert to -0.0029
-        if abs(temp_coeff) > 0.01:
-            temp_coeff = temp_coeff / 100.0
-        
-        # Calculate Voc at Tmin
-        # Formula: Voc_cold = Voc_STC × (1 + temp_coeff × (Tmin - 25))
-        delta_t = tmin - 25.0
-        voc_cold = voc * (1 + temp_coeff * delta_t)
+
+        coeff, _ = self._voc_coeff(data)
+        # At sunrise the cell is at ambient temperature, so ambient Tmin is the
+        # correct (conservative) cell temperature for the maximum-voltage check.
+        voc_cold = voltage_at_temp(voc, coeff, tmin)
         string_voc_cold = voc_cold * mps
-        
-        # Store calculated values
-        self.calculated["module_voc_v"] = voc
-        self.calculated["temp_coeff_used"] = temp_coeff
-        self.calculated["temp_coeff_percent"] = temp_coeff * 100
-        self.calculated["delta_t"] = delta_t
-        self.calculated["voc_cold_per_module"] = round(voc_cold, 2)
-        self.calculated["string_voc_at_tmin"] = round(string_voc_cold, 1)
-        self.calculated["modules_per_string"] = mps
-        self.calculated["inverter_dc_max"] = inv_vmax
-        
-        # Calculate margin
         margin = inv_vmax - string_voc_cold
-        margin_pct = (margin / inv_vmax) * 100 if inv_vmax > 0 else 0
-        self.calculated["voltage_margin_v"] = round(margin, 1)
-        self.calculated["voltage_margin_pct"] = round(margin_pct, 1)
-        
-        # Calculate max modules per string
-        max_mps = int(inv_vmax / voc_cold) if voc_cold > 0 else 0
-        self.calculated["max_modules_per_string"] = max_mps
-        
-        # Evaluate
+        margin_pct = (margin / inv_vmax) * 100 if inv_vmax > 0 else 0.0
+        max_mps = max_modules_per_string(inv_vmax, voc_cold)
+
+        self.calculated.update({
+            "module_voc_v": voc,
+            "temp_coeff_used": coeff,
+            "temp_coeff_percent": round(coeff * 100, 3),
+            "delta_t": tmin - STC_TEMP_C,
+            "voc_cold_per_module": round(voc_cold, 2),
+            "string_voc_at_tmin": round(string_voc_cold, 1),
+            "modules_per_string": mps,
+            "inverter_dc_max": inv_vmax,
+            "voltage_margin_v": round(margin, 1),
+            "voltage_margin_pct": round(margin_pct, 1),
+            "max_modules_per_string": max_mps,
+        })
+
         if string_voc_cold > inv_vmax:
             self._add_check("IEC_62548", StandardCheck(
                 name="String Voltage at Tmin",
                 description="String Voc must not exceed inverter DC max",
                 status="FAIL",
                 actual_value=f"{string_voc_cold:.0f}V",
-                required_value=f"< {inv_vmax:.0f}V",
+                required_value=f"≤ {inv_vmax:.0f}V",
             ))
-            
-            self.issues.append(Issue(
-                severity=Severity.CRITICAL,
-                title="⚡ String Voltage Exceeds Inverter Maximum",
-                description=f"At {tmin}°C, string Voc ({string_voc_cold:.0f}V) exceeds inverter max ({inv_vmax:.0f}V)",
+            self._issue(
+                Severity.CRITICAL,
+                "⚡ String Voltage Exceeds Inverter Maximum",
+                f"At {tmin:.1f}°C, string Voc ({string_voc_cold:.0f}V) exceeds inverter max ({inv_vmax:.0f}V)",
                 actual_value=f"{string_voc_cold:.0f}V ({mps} modules × {voc_cold:.1f}V)",
-                required_value=f"< {inv_vmax:.0f}V",
-                impact="INVERTER DAMAGE - Over-voltage will destroy inverter",
+                required_value=f"≤ {inv_vmax:.0f}V",
+                impact="Inverter DC input over-voltage: equipment damage and warranty loss",
                 recommendation=f"Reduce modules per string from {mps} to {max_mps}",
-                reference="IEC 62548 §6.2.2",
+                reference="IEC 62548 §7.3",
                 priority_score=100,
-            ))
+            )
         elif margin_pct < 5.0:
             self._add_check("IEC_62548", StandardCheck(
                 name="String Voltage at Tmin",
                 description="String Voc within limits but margin tight",
                 status="WARNING",
                 actual_value=f"{string_voc_cold:.0f}V ({margin_pct:.1f}% margin)",
-                required_value=f"< {inv_vmax:.0f}V (>5% margin recommended)",
+                required_value=f"≤ {inv_vmax:.0f}V (>5% margin recommended)",
             ))
-            
-            self.issues.append(Issue(
-                severity=Severity.WARNING,
-                title="String Voltage Margin Tight",
-                description=f"Voltage margin ({margin_pct:.1f}%) below 5% recommended",
+            self._issue(
+                Severity.WARNING,
+                "String Voltage Margin Tight",
+                f"Voltage margin ({margin_pct:.1f}%) below 5% recommended",
                 actual_value=f"{string_voc_cold:.0f}V",
-                required_value=f"< {inv_vmax:.0f}V with >5% margin",
-                impact="Risk of over-voltage during extreme cold",
-                recommendation=f"Consider reducing to {max_mps} modules per string",
-                reference="IEC 62548",
+                required_value=f"≤ {inv_vmax:.0f}V with >5% margin",
+                impact="Little headroom for record cold or datasheet tolerance",
+                recommendation=f"Maximum is {max_mps} modules per string; consider one fewer for margin",
+                reference="IEC 62548 §7.3",
                 priority_score=70,
-            ))
+            )
         else:
             self._add_check("IEC_62548", StandardCheck(
                 name="String Voltage at Tmin",
                 description="String Voc within safe limits",
                 status="PASS",
                 actual_value=f"{string_voc_cold:.0f}V ({margin_pct:.1f}% margin)",
-                required_value=f"< {inv_vmax:.0f}V",
+                required_value=f"≤ {inv_vmax:.0f}V",
             ))
-            
-            self.issues.append(Issue(
-                severity=Severity.PASS,
-                title="String Voltage OK",
-                description=f"String Voc ({string_voc_cold:.0f}V) within limits with {margin_pct:.1f}% margin",
+            self._issue(
+                Severity.PASS,
+                "String Voltage OK",
+                f"String Voc ({string_voc_cold:.0f}V) within limits with {margin_pct:.1f}% margin",
                 actual_value=f"{string_voc_cold:.0f}V",
-                required_value=f"< {inv_vmax:.0f}V",
+                required_value=f"≤ {inv_vmax:.0f}V",
                 impact="Safe operation",
                 recommendation="No action required",
-                reference="IEC 62548",
-                priority_score=0,
-            ))
-    
+                reference="IEC 62548 §7.3",
+            )
+
+    # ------------------------------------------------------------------
+    # IEC 62548: string operating voltage inside the MPPT window
+    # ------------------------------------------------------------------
     def _check_mppt_voltage(self, data: MergedExtraction) -> None:
-        """Check string Vmp at operating temperatures vs MPPT range."""
+        """String Vmp at hot cell temperature ≥ MPPT min, and at Tmin ≤ MPPT max."""
         vmp = data.module_vmp_v
-        temp_coeff = data.temp_coeff_voc  # Use Voc coeff as approximation
         mps = data.modules_per_string
         mppt_min = data.inverter_mppt_min_v
         mppt_max = data.inverter_mppt_max_v
         tmin = data.tmin_c
         tmax = data.tmax_c
-        isc = data.module_isc_a
-        
+
         if not all([vmp, mps, mppt_min, mppt_max]):
-            self._add_check("IEC_62109", StandardCheck(
+            self._add_check("IEC_62548", StandardCheck(
                 name="MPPT Voltage Range",
                 description="Insufficient data for MPPT check",
                 status="NOT_CHECKED",
+                details="Needs module Vmp, modules per string and inverter MPPT range",
             ))
             return
-        
-        # Normalize temp coefficient
-        if temp_coeff is None:
-            temp_coeff = -0.29
-        if temp_coeff > 0:
-            temp_coeff = -temp_coeff
-        if abs(temp_coeff) > 0.01:
-            temp_coeff = temp_coeff / 100.0
-        
-        checks_added = 0
-        
-        # Calculate Vmp at high temp (summer)
-        if tmax:
-            delta_t_hot = tmax - 25.0
-            vmp_hot = vmp * (1 + temp_coeff * delta_t_hot)
-            string_vmp_hot = vmp_hot * mps
+
+        if tmax is not None:
+            # Panels run far hotter than the air: use the NOCT cell-temperature
+            # model and the (steeper) Vmp coefficient, not ambient Tmax.
+            cell_hot = cell_temperature(tmax)
+            string_vmp_hot = voltage_at_temp(vmp, DEFAULT_VMP_COEFF, cell_hot) * mps
+            self.calculated["cell_temp_at_tmax"] = round(cell_hot, 1)
             self.calculated["string_vmp_at_tmax"] = round(string_vmp_hot, 1)
-            
-            if string_vmp_hot < mppt_min:
-                self._add_check("IEC_62109", StandardCheck(
-                    name="MPPT Range at High Temp",
-                    description="String Vmp must be above MPPT minimum",
-                    status="WARNING",
-                    actual_value=f"{string_vmp_hot:.0f}V at {tmax}°C",
+            ok = string_vmp_hot >= mppt_min
+            self._add_check("IEC_62548", StandardCheck(
+                name="MPPT Range at High Temp",
+                description="String Vmp must stay above MPPT minimum on the hottest day",
+                status="PASS" if ok else "WARNING",
+                actual_value=f"{string_vmp_hot:.0f}V at cell {cell_hot:.0f}°C (air {tmax:.0f}°C)",
+                required_value=f"≥ {mppt_min:.0f}V",
+            ))
+            if not ok:
+                self._issue(
+                    Severity.WARNING,
+                    "String Voltage Below MPPT at High Temp",
+                    f"At {cell_hot:.0f}°C cell temperature, string Vmp falls below MPPT minimum",
+                    actual_value=f"{string_vmp_hot:.0f}V",
                     required_value=f"≥ {mppt_min:.0f}V",
-                ))
-                
-                self.issues.append(Issue(
-                    severity=Severity.WARNING,
-                    title="String Voltage Below MPPT at High Temp",
-                    description=f"At {tmax}°C, string Vmp falls below MPPT minimum",
-                    actual_value=f"{string_vmp_hot:.0f}V at {tmax}°C",
-                    required_value=f"≥ {mppt_min:.0f}V",
-                    impact="Energy loss during hot days",
-                    recommendation="Add modules or use inverter with lower MPPT minimum",
-                    reference="IEC 62109",
+                    impact="Inverter leaves the MPPT window on hot afternoons: energy loss",
+                    recommendation="Add modules per string or use an inverter with a lower MPPT minimum",
+                    reference="IEC 62548",
                     priority_score=60,
-                ))
-                checks_added += 1
-            else:
-                self._add_check("IEC_62109", StandardCheck(
-                    name="MPPT Range at High Temp",
-                    description="String Vmp above MPPT minimum at high temp",
-                    status="PASS",
-                    actual_value=f"{string_vmp_hot:.0f}V at {tmax}°C",
-                    required_value=f"≥ {mppt_min:.0f}V",
-                ))
-                checks_added += 1
-        
-        # Calculate Vmp at low temp (winter)
+                )
+
         if tmin is not None:
-            delta_t_cold = tmin - 25.0
-            vmp_cold = vmp * (1 + temp_coeff * delta_t_cold)
-            string_vmp_cold = vmp_cold * mps
+            coeff, _ = (data.temp_coeff_voc, False) if data.temp_coeff_voc is not None else (DEFAULT_VOC_COEFF, True)
+            string_vmp_cold = voltage_at_temp(vmp, coeff, tmin) * mps
             self.calculated["string_vmp_at_tmin"] = round(string_vmp_cold, 1)
-            
-            if string_vmp_cold > mppt_max:
-                self._add_check("IEC_62109", StandardCheck(
-                    name="MPPT Range at Low Temp",
-                    description="String Vmp must be below MPPT maximum",
-                    status="WARNING",
-                    actual_value=f"{string_vmp_cold:.0f}V at {tmin}°C",
-                    required_value=f"≤ {mppt_max:.0f}V",
-                ))
-                
-                self.issues.append(Issue(
-                    severity=Severity.WARNING,
-                    title="String Voltage Above MPPT at Low Temp",
-                    description=f"At {tmin}°C, string Vmp exceeds MPPT maximum",
-                    actual_value=f"{string_vmp_cold:.0f}V at {tmin}°C",
+            ok = string_vmp_cold <= mppt_max
+            self._add_check("IEC_62548", StandardCheck(
+                name="MPPT Range at Low Temp",
+                description="String Vmp must stay below MPPT maximum on the coldest morning",
+                status="PASS" if ok else "WARNING",
+                actual_value=f"{string_vmp_cold:.0f}V at {tmin:.1f}°C",
+                required_value=f"≤ {mppt_max:.0f}V",
+            ))
+            if not ok:
+                self._issue(
+                    Severity.WARNING,
+                    "String Voltage Above MPPT at Low Temp",
+                    f"At {tmin:.1f}°C, string Vmp exceeds MPPT maximum",
+                    actual_value=f"{string_vmp_cold:.0f}V",
                     required_value=f"≤ {mppt_max:.0f}V",
                     impact="Energy loss during cold mornings",
                     recommendation="Reduce modules per string",
-                    reference="IEC 62109",
+                    reference="IEC 62548",
                     priority_score=60,
-                ))
-                checks_added += 1
-            else:
-                self._add_check("IEC_62109", StandardCheck(
-                    name="MPPT Range at Low Temp",
-                    description="String Vmp below MPPT maximum at low temp",
-                    status="PASS",
-                    actual_value=f"{string_vmp_cold:.0f}V at {tmin}°C",
-                    required_value=f"≤ {mppt_max:.0f}V",
-                ))
-                checks_added += 1
-        
-        # Check string current
-        if isc:
-            self._add_check("IEC_62109", StandardCheck(
-                name="MPPT Current",
-                description="MPPT current within typical limits",
-                status="PASS",
-                actual_value=f"{isc:.1f}A",
-            ))
-            self.calculated["module_isc_a"] = isc
-    
+                )
+
+        if data.module_isc_a:
+            self.calculated["module_isc_a"] = data.module_isc_a
+
+    # ------------------------------------------------------------------
+    # Sizing: DC/AC ratio
+    # ------------------------------------------------------------------
     def _check_dc_ac_ratio(self, data: MergedExtraction) -> None:
-        """Check DC/AC ratio."""
+        """DC/AC ratio against the 1.0–1.3 design band."""
         dc_power = data.system_capacity_kw
-        # Account for multiple inverters; assume count >=1 for safety
-        inverter_count = getattr(data, "inverter_count", None) or 1
-        ac_power_single = data.inverter_ac_power_kw
-        ac_power = ac_power_single * inverter_count if ac_power_single else None
-        
+        inverter_count = data.inverter_count or 1
+        ac_power = data.inverter_ac_power_kw * inverter_count if data.inverter_ac_power_kw else None
+
         if not dc_power or not ac_power:
             self._add_check("SEC_BEST", StandardCheck(
                 name="DC/AC Ratio",
                 description="Insufficient data for DC/AC ratio check",
                 status="NOT_CHECKED",
+                details="Needs DC capacity (SLD or modules × Pmax) and inverter AC rating",
             ))
             return
-        
+
         ratio = dc_power / ac_power
-        self.calculated["dc_ac_ratio"] = round(ratio, 2)
-        self.calculated["dc_power_kw"] = dc_power
-        self.calculated["ac_power_kw"] = ac_power
-        self.calculated["inverter_count"] = inverter_count
-        
+        share = clipping_share(ratio)
+        self.calculated.update({
+            "dc_ac_ratio": round(ratio, 2),
+            "dc_power_kw": dc_power,
+            "ac_power_kw": ac_power,
+            "inverter_count": inverter_count,
+            "stc_power_above_ac_pct": round(share * 100, 1),
+        })
+
+        band = "1.0 - 1.3"
         if ratio > 1.5:
-            self._add_check("SEC_BEST", StandardCheck(
-                name="DC/AC Ratio",
-                description="DC/AC ratio should be 1.0-1.3",
-                status="FAIL",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
-            ))
-            
-            clipping_estimate = min(95, (ratio - 1.0) * 100)
-            self.issues.append(Issue(
-                severity=Severity.CRITICAL,
-                title="DC/AC Ratio Too High",
-                description=f"DC/AC ratio ({ratio:.2f}) significantly exceeds recommended range",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
-                impact=f"Significant clipping losses (~{clipping_estimate:.0f}% at peak)",
-                recommendation="Use larger inverter or reduce panel count",
-                reference="SEC Best Practice v2",
-                priority_score=90,
-            ))
+            status, severity, title = "FAIL", Severity.CRITICAL, "DC/AC Ratio Too High"
+            impact = (f"{share * 100:.0f}% of STC DC power is above the inverter rating "
+                      "and is clipped at peak; annual loss needs a yield simulation")
+            rec, score = "Use a larger inverter or reduce the module count", 90
         elif ratio > 1.3:
-            self._add_check("SEC_BEST", StandardCheck(
-                name="DC/AC Ratio",
-                description="DC/AC ratio slightly high",
-                status="WARNING",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
-            ))
-            
-            self.issues.append(Issue(
-                severity=Severity.WARNING,
-                title="DC/AC Ratio High",
-                description=f"DC/AC ratio ({ratio:.2f}) exceeds recommended maximum of 1.3",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
-                impact="May cause clipping during peak hours",
-                recommendation="Consider larger inverter",
-                reference="SEC Best Practice v2",
-                priority_score=50,
-            ))
+            status, severity, title = "WARNING", Severity.WARNING, "DC/AC Ratio High"
+            impact = f"Clipping at peak irradiance ({share * 100:.0f}% of STC DC power above AC rating)"
+            rec, score = "Confirm clipping losses with a yield simulation or use a larger inverter", 50
         elif ratio < 1.0:
-            self._add_check("SEC_BEST", StandardCheck(
-                name="DC/AC Ratio",
-                description="DC/AC ratio too low",
-                status="WARNING",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
-            ))
-            
-            self.issues.append(Issue(
-                severity=Severity.WARNING,
-                title="DC/AC Ratio Low",
-                description=f"DC/AC ratio ({ratio:.2f}) below recommended minimum of 1.0",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
-                impact="Inverter underutilized, higher cost per kWh",
-                recommendation="Add more panels or use smaller inverter",
-                reference="SEC Best Practice v2",
-                priority_score=40,
-            ))
+            status, severity, title = "WARNING", Severity.WARNING, "DC/AC Ratio Low"
+            impact = "Inverter under-utilised: higher cost per kWh"
+            rec, score = "Add modules or use a smaller inverter", 40
         else:
             self._add_check("SEC_BEST", StandardCheck(
-                name="DC/AC Ratio",
-                description="DC/AC ratio within optimal range",
-                status="PASS",
-                actual_value=f"{ratio:.2f}",
-                required_value="1.0 - 1.3",
+                name="DC/AC Ratio", description="DC/AC ratio within optimal range",
+                status="PASS", actual_value=f"{ratio:.2f}", required_value=band,
             ))
-    
+            return
+
+        self._add_check("SEC_BEST", StandardCheck(
+            name="DC/AC Ratio", description=f"DC/AC ratio outside {band}",
+            status=status, actual_value=f"{ratio:.2f}", required_value=band,
+        ))
+        self._issue(severity, title, f"DC/AC ratio ({ratio:.2f}) outside recommended {band}",
+                    actual_value=f"{ratio:.2f}", required_value=band, impact=impact,
+                    recommendation=rec, reference="SEC Best Practice v2", priority_score=score)
+
+    # ------------------------------------------------------------------
+    # Cable voltage drop
+    # ------------------------------------------------------------------
     def _check_voltage_drop(self, data: MergedExtraction) -> None:
-        """Check cable voltage drops."""
+        """Per-run AC checks when the workbook was parsed; otherwise summary limits."""
+        runs = list(getattr(data, "ac_cable_runs", None) or [])
+        if runs:
+            self._check_ac_runs(runs, data.ac_operating_voltage_v or 400.0)
+        self._check_summary_voltage_drop(data, skip_ac=bool(runs))
+
+    def _check_ac_runs(self, runs: List[CableRun], voltage_v: float) -> None:
+        limits = {"inverter_to_combiner": AC_VD_LIMIT_INV_PCT, "combiner_to_mdb": AC_VD_LIMIT_FEEDER_PCT}
+        labels = {"inverter_to_combiner": "Inverter → Combiner", "combiner_to_mdb": "Combiner → MDB"}
+        self.calculated["ac_operating_voltage_v"] = voltage_v
+        self.calculated["ac_runs_checked"] = len(runs)
+
+        for segment, limit in limits.items():
+            seg_runs = [r for r in runs if r.segment == segment]
+            if not seg_runs:
+                continue
+            worst = max(seg_runs, key=lambda r: r.stated_vd_pct)
+            over = [r for r in seg_runs if r.stated_vd_pct > limit]
+            only_at_reduced = [r for r in seg_runs
+                               if r.stated_vd_pct <= limit < r.calc_vd_pct]
+            self.calculated[f"max_vd_{segment}_pct"] = round(worst.stated_vd_pct, 2)
+            status = "FAIL" if over else ("WARNING" if only_at_reduced else "PASS")
+            self._add_check("IEC_60364", StandardCheck(
+                name=f"AC Voltage Drop ({labels[segment]})",
+                description=f"{len(seg_runs)} runs, limit {limit:.1f}%",
+                status=status,
+                actual_value=f"max {worst.stated_vd_pct:.2f}% ({worst.source})",
+                required_value=f"≤ {limit:.1f}%",
+            ))
+            if over:
+                names = ", ".join(r.source for r in over[:6]) + ("…" if len(over) > 6 else "")
+                self._issue(
+                    Severity.WARNING,
+                    f"AC Voltage Drop Over Limit ({labels[segment]})",
+                    f"{len(over)} run(s) exceed {limit:.1f}%: {names}",
+                    actual_value=f"max {worst.stated_vd_pct:.2f}%",
+                    required_value=f"≤ {limit:.1f}%",
+                    impact="Energy loss and voltage-rise risk at the inverter terminals",
+                    recommendation="Increase conductor size or shorten the run",
+                    reference="IEC 60364-5-52 Annex G",
+                    priority_score=55,
+                )
+            if only_at_reduced:
+                worst_calc = max(only_at_reduced, key=lambda r: r.calc_vd_pct)
+                implied = worst_calc.current_a * worst_calc.stated_vd_pct / worst_calc.calc_vd_pct
+                self._issue(
+                    Severity.WARNING,
+                    f"AC Voltage Drop Passes Only at Reduced Current ({labels[segment]})",
+                    (f"{len(only_at_reduced)} run(s) pass at the workbook's stated drop but exceed "
+                     f"{limit:.1f}% when recomputed at the table's own I max "
+                     f"(e.g. {worst_calc.source}: {worst_calc.stated_vd_pct:.2f}% stated vs "
+                     f"{worst_calc.calc_vd_pct:.2f}% at {worst_calc.current_a:.1f} A; the sheet value "
+                     f"implies ≈{implied:.0f} A)"),
+                    actual_value=f"up to {worst_calc.calc_vd_pct:.2f}% at I max",
+                    required_value=f"≤ {limit:.1f}%",
+                    impact="Compliance depends on which current the drop is evaluated at",
+                    recommendation="Confirm the design current used for voltage drop (inverter rated vs. 1.2–1.25× sizing current)",
+                    reference="IEC 60364-5-52 Annex G",
+                    priority_score=45,
+                )
+
+        def flagged_above(r: CableRun) -> bool:
+            return r.stated_vd_pct <= limits[r.segment] < r.calc_vd_pct
+
+        mismatched = [r for r in runs
+                      if abs(r.calc_vd_pct - r.stated_vd_pct) > 0.05 and not flagged_above(r)]
+        if mismatched:
+            self._issue(
+                Severity.INFO,
+                "Workbook Voltage Drop Differs From Its Inputs",
+                f"{len(mismatched)} run(s) where the stated VD% does not equal Z·I·L/(10·V·n) at {voltage_v:.0f} V",
+                recommendation="Check the voltage-drop formula and current used in the workbook",
+                reference="Cable sizing workbook",
+                priority_score=15,
+            )
+
+    def _check_summary_voltage_drop(self, data: MergedExtraction, skip_ac: bool) -> None:
         dc_vd = data.dc_voltage_drop_percent
         ac_vd = data.ac_voltage_drop_percent
-        
-        # DC Voltage Drop
+
         if dc_vd is not None:
             self.calculated["dc_voltage_drop_pct"] = dc_vd
-            if dc_vd > 3.0:
-                self.issues.append(Issue(
-                    severity=Severity.WARNING,
-                    title="DC Voltage Drop High",
-                    description=f"DC voltage drop ({dc_vd:.2f}%) exceeds 3% limit",
-                    actual_value=f"{dc_vd:.2f}%",
-                    required_value="≤ 3%",
-                    impact="Energy loss, potential hot spots",
-                    recommendation="Increase DC cable size",
-                    reference="IEC 62548",
-                    priority_score=55,
-                ))
-        
-        # AC Voltage Drop
+            if dc_vd > DC_VD_LIMIT_PCT:
+                self._issue(Severity.WARNING, "DC Voltage Drop High",
+                            f"DC voltage drop ({dc_vd:.2f}%) exceeds {DC_VD_LIMIT_PCT:.0f}% limit",
+                            actual_value=f"{dc_vd:.2f}%", required_value=f"≤ {DC_VD_LIMIT_PCT:.0f}%",
+                            impact="Energy loss", recommendation="Increase DC cable size",
+                            reference="IEC 62548", priority_score=55)
+
         if ac_vd is not None:
             self.calculated["ac_voltage_drop_pct"] = ac_vd
-            if ac_vd > 3.0:
-                self.issues.append(Issue(
-                    severity=Severity.WARNING,
-                    title="AC Voltage Drop High",
-                    description=f"AC voltage drop ({ac_vd:.2f}%) exceeds 3% limit",
-                    actual_value=f"{ac_vd:.2f}%",
-                    required_value="≤ 3%",
-                    impact="Energy loss, voltage regulation issues",
-                    recommendation="Increase AC cable size",
-                    reference="SEC Best Practice",
-                    priority_score=55,
-                ))
-        
-        # Total Voltage Drop
+            if not skip_ac and ac_vd > AC_VD_LIMIT_INV_PCT:
+                self._issue(Severity.WARNING, "AC Voltage Drop High",
+                            f"AC voltage drop ({ac_vd:.2f}%) exceeds {AC_VD_LIMIT_INV_PCT:.0f}% limit",
+                            actual_value=f"{ac_vd:.2f}%", required_value=f"≤ {AC_VD_LIMIT_INV_PCT:.0f}%",
+                            impact="Energy loss, voltage regulation issues",
+                            recommendation="Increase AC cable size",
+                            reference="IEC 60364-5-52 Annex G", priority_score=55)
+
         if dc_vd is not None and ac_vd is not None:
             total_vd = dc_vd + ac_vd
-            self.calculated["total_voltage_drop_pct"] = total_vd
-            if total_vd > 5.0:
-                self.issues.append(Issue(
-                    severity=Severity.WARNING,
-                    title="Total Voltage Drop High",
-                    description=f"Total voltage drop ({total_vd:.2f}%) exceeds 5% limit",
-                    actual_value=f"{total_vd:.2f}%",
-                    required_value="≤ 5%",
-                    impact="Significant energy loss",
-                    recommendation="Review cable sizing for both DC and AC",
-                    reference="SEC Best Practice",
-                    priority_score=60,
-                ))
+            self.calculated["total_voltage_drop_pct"] = round(total_vd, 2)
+            if total_vd > TOTAL_VD_LIMIT_PCT:
+                self._issue(Severity.WARNING, "Total Voltage Drop High",
+                            f"Total voltage drop ({total_vd:.2f}%) exceeds {TOTAL_VD_LIMIT_PCT:.0f}% limit",
+                            actual_value=f"{total_vd:.2f}%", required_value=f"≤ {TOTAL_VD_LIMIT_PCT:.0f}%",
+                            impact="Significant energy loss",
+                            recommendation="Review cable sizing for both DC and AC",
+                            reference="IEC 60364-5-52 Annex G", priority_score=60)
         elif dc_vd is not None or ac_vd is not None:
-            # Show whatever is available, but flag missing counterpart
-            total_vd = dc_vd if dc_vd is not None else ac_vd
-            self.calculated["total_voltage_drop_pct"] = total_vd
+            available = dc_vd if dc_vd is not None else ac_vd
             missing_side = "AC" if dc_vd is not None else "DC"
-            self.issues.append(Issue(
-                severity=Severity.INFO,
-                title=f"{missing_side} Voltage Drop Missing",
-                description=f"{missing_side} voltage drop data not provided; total uses available side only",
-                actual_value=f"{total_vd:.2f}%",
-                required_value="Provide both AC and DC drops for full check",
-                impact="Total VD may be understated",
-                recommendation=f"Add {missing_side} voltage drop column in cable sheet",
-                reference="SEC Best Practice",
-                priority_score=20,
-            ))
-    
+            self.calculated["total_voltage_drop_pct"] = available
+            self._issue(Severity.INFO, f"{missing_side} Voltage Drop Missing",
+                        f"{missing_side} voltage drop not provided; total uses the available side only",
+                        actual_value=f"{available:.2f}%",
+                        required_value="Provide both AC and DC drops for a full check",
+                        impact="Total voltage drop may be understated",
+                        recommendation=f"Add {missing_side} voltage drop to the cable sizing workbook",
+                        reference="IEC 60364-5-52 Annex G", priority_score=20)
+
+    # ------------------------------------------------------------------
+    # Site environment
+    # ------------------------------------------------------------------
     def _check_environmental(self, data: MergedExtraction) -> None:
-        """Check environmental considerations."""
         location = data.location or ""
         tmax = data.tmax_c
         current_wind = getattr(data, "current_wind_speed", None)
@@ -662,157 +681,125 @@ class AnalysisEngine:
         if current_wind is not None:
             self.calculated["current_wind_speed_kmh"] = current_wind
         if max_wind is not None:
-            self.calculated["max_wind_speed_kmh"] = max_wind
-            # Rear-side static load check (wind pressure vs module rear rating)
-            try:
-                v_ms = max_wind / 3.6  # km/h -> m/s
-                wind_pressure_pa = 0.613 * (v_ms ** 2)  # simplified q = 0.613 V^2
-                rear_rating_pa = 2400.0  # typical rear-side static load rating
-                self.calculated["rear_static_load_pa"] = round(wind_pressure_pa, 1)
-                self.calculated["rear_static_rating_pa"] = rear_rating_pa
-                if wind_pressure_pa > rear_rating_pa:
-                    self.issues.append(Issue(
-                        severity=Severity.WARNING,
-                        title="Rear-Side Static Load Exceeds Rating",
-                        description=f"Wind pressure {wind_pressure_pa:.0f} Pa exceeds typical rear rating {rear_rating_pa:.0f} Pa",
-                        actual_value=f"{wind_pressure_pa:.0f} Pa",
-                        required_value=f"≤ {rear_rating_pa:.0f} Pa",
-                        impact="Risk of module/frame damage under extreme wind",
-                        recommendation="Verify module load rating and racking design; consider higher-rated modules or additional anchorage",
-                        reference="IEC 61215 / manufacturer datasheet",
-                        priority_score=55,
-                    ))
-                else:
-                    self._add_check("SEC_CONN", StandardCheck(
-                        name="Rear Static Load (Wind)",
-                        description="Wind-induced rear load within module rating",
-                        status="PASS",
-                        actual_value=f"{wind_pressure_pa:.0f} Pa",
-                        required_value=f"≤ {rear_rating_pa:.0f} Pa",
-                    ))
-            except Exception:
-                pass
-        
-        # Coastal areas
-        coastal_keywords = ["jeddah", "dammam", "yanbu", "jubail", "khobar", "jizan"]
-        is_coastal = any(k in location.lower() for k in coastal_keywords)
-        
-        if is_coastal:
+            self._check_wind_load(max_wind)
+
+        coastal_keywords = ("jeddah", "dammam", "yanbu", "jubail", "khobar", "jizan", "jazan",
+                            "rabigh", "qatif", "neom", "duba", "umluj")
+        if any(k in location.lower() for k in coastal_keywords):
             self._add_check("SEC_CONN", StandardCheck(
                 name="Coastal Environment",
-                description="Marine-grade materials required",
+                description="Salt-mist and corrosion protection required",
                 status="WARNING",
                 actual_value=f"Location: {location}",
-                required_value="IP65+ rated equipment",
+                required_value="IEC 61701 salt-mist rated modules, C5 corrosion protection",
             ))
-            
-            self.issues.append(Issue(
-                severity=Severity.INFO,
-                title="Coastal Location",
-                description=f"Site ({location}) is in coastal area",
-                actual_value=location,
-                required_value="Marine-grade equipment",
-                impact="Corrosion risk without proper materials",
-                recommendation="Use IP65+ rated equipment with corrosion protection",
-                reference="SEC Guidelines",
-                priority_score=30,
-            ))
+            self._issue(Severity.INFO, "Coastal Location",
+                        f"Site ({location}) is in a coastal area",
+                        actual_value=location,
+                        required_value="IEC 61701 modules; ISO 12944 C5 structures",
+                        impact="Corrosion of frames, racking and enclosures",
+                        recommendation="Specify salt-mist tested modules and C5-rated coatings/enclosures",
+                        reference="IEC 61701 / ISO 12944", priority_score=30)
         else:
             self._add_check("SEC_CONN", StandardCheck(
-                name="Environment",
-                description="Non-coastal location",
-                status="PASS",
-                actual_value=f"Location: {location}",
+                name="Environment", description="Non-coastal location",
+                status="PASS", actual_value=f"Location: {location}",
             ))
 
-        # High wind advisory if max gust available
-        if max_wind is not None:
-            if max_wind >= 80:  # km/h threshold (~22 m/s)
-                self.issues.append(Issue(
-                    severity=Severity.INFO,
-                    title="High Wind Gusts",
-                    description=f"10-year max gust = {max_wind:.1f} km/h",
-                    actual_value=f"{max_wind:.1f} km/h",
-                    required_value="Verify structural/wind load rating",
-                    impact="Potential structural and mounting stress",
-                    recommendation="Confirm racking anchorage and wind load design per local code",
-                    reference="SEC Best Practice",
-                    priority_score=25,
-                ))
-        
-        # High temperature
-        if tmax and tmax > 45:
+        if tmax is not None and tmax > 45:
             self._add_check("SEC_BEST", StandardCheck(
-                name="High Temperature",
-                description="Derating required above 45°C",
-                status="WARNING",
-                actual_value=f"{tmax}°C",
-                required_value="Equipment rated for high temp",
+                name="High Temperature", description="Equipment derating required above 45°C",
+                status="WARNING", actual_value=f"{tmax}°C",
+                required_value="Equipment rated for site temperature",
             ))
-            
-            self.issues.append(Issue(
-                severity=Severity.INFO,
-                title="High Ambient Temperature",
-                description=f"Design temperature ({tmax}°C) exceeds 45°C",
-                actual_value=f"{tmax}°C",
-                required_value="Equipment rated for >45°C",
-                impact="Derating may be required",
-                recommendation="Verify equipment temperature ratings",
-                reference="SEC Best Practice",
-                priority_score=25,
-            ))
-        elif tmax:
+            self._issue(Severity.INFO, "High Ambient Temperature",
+                        f"Design temperature ({tmax}°C) exceeds 45°C",
+                        actual_value=f"{tmax}°C", required_value="Equipment rated for >45°C",
+                        impact="Inverter output derating and cable ampacity derating",
+                        recommendation="Verify inverter derating curve and cable correction factors",
+                        reference="SEC Best Practice", priority_score=25)
+        elif tmax is not None:
             self._add_check("SEC_BEST", StandardCheck(
-                name="Temperature",
-                description="Operating temperature within normal range",
-                status="PASS",
-                actual_value=f"{tmax}°C max",
+                name="Temperature", description="Operating temperature within normal range",
+                status="PASS", actual_value=f"{tmax}°C max",
             ))
-    
+
+    def _check_wind_load(self, max_wind_kmh: float) -> None:
+        """Screening check: gust dynamic pressure vs module design load (no pressure coefficient)."""
+        q = wind_dynamic_pressure_pa(max_wind_kmh)
+        design = module_design_load_pa(MODULE_REAR_TEST_LOAD_PA)
+        self.calculated.update({
+            "max_wind_speed_kmh": max_wind_kmh,
+            "rear_static_load_pa": round(q, 1),
+            "rear_static_rating_pa": round(design, 0),
+        })
+        ok = q <= design
+        self._add_check("SEC_BEST", StandardCheck(
+            name="Rear Static Load (Wind)",
+            description="Gust dynamic pressure vs module design load (test load ÷ 1.5)",
+            status="PASS" if ok else "WARNING",
+            actual_value=f"{q:.0f} Pa",
+            required_value=f"≤ {design:.0f} Pa",
+            details="Screening only: excludes pressure coefficients and return period",
+        ))
+        if not ok:
+            self._issue(Severity.WARNING, "Wind Pressure Exceeds Module Design Load",
+                        f"Gust pressure {q:.0f} Pa exceeds design load {design:.0f} Pa",
+                        actual_value=f"{q:.0f} Pa", required_value=f"≤ {design:.0f} Pa",
+                        impact="Risk of module/frame damage under extreme wind",
+                        recommendation="Verify module load rating and racking design to local wind code",
+                        reference="IEC 61215-2 MQT 16", priority_score=55)
+        if max_wind_kmh >= 80:
+            self._issue(Severity.INFO, "High Wind Gusts",
+                        f"Historical max gust = {max_wind_kmh:.1f} km/h",
+                        actual_value=f"{max_wind_kmh:.1f} km/h",
+                        required_value="Verify structural/wind load rating",
+                        impact="Structural and mounting stress",
+                        recommendation="Confirm racking anchorage and wind load design per local code",
+                        reference="SBC 301 (Saudi Building Code loads)", priority_score=25)
+
     def _check_module_compatibility(self, data: MergedExtraction) -> None:
-        """Check module-inverter compatibility."""
-        isc = data.module_isc_a
-        mppt_count = data.mppt_count
-        strings_per_mppt = data.strings_per_mppt
-        
-        if isc and strings_per_mppt:
-            total_current = isc * strings_per_mppt
-            self.calculated["total_string_current_per_mppt"] = round(total_current, 1)
-    
+        """Record per-MPPT current for display (no inverter input-current limit extracted yet)."""
+        if data.module_isc_a and data.strings_per_mppt:
+            self.calculated["total_string_current_per_mppt"] = round(data.module_isc_a * data.strings_per_mppt, 1)
+
     def _check_protection(self, data: MergedExtraction) -> None:
-        """Check protection requirements."""
+        """Items that need documents SANAD does not parse yet: reported, never auto-passed."""
         self._add_check("IEC_60364", StandardCheck(
             name="Protection Coordination",
             description="Verify protection device coordination",
             status="NOT_CHECKED",
             details="Manual verification required",
         ))
-        
         self._add_check("SEC_CONN", StandardCheck(
             name="Anti-Islanding",
-            description="Anti-islanding protection required",
-            status="PASS",
-            details="Assumed compliant (inverter feature)",
+            description="Inverter anti-islanding certification (IEC 62116)",
+            status="NOT_CHECKED",
+            details="Confirm on the inverter certificate; not extracted from datasheets",
         ))
-    
+
     def _extract_cable_info(self, data: MergedExtraction) -> None:
-        """Extract cable information for display."""
+        """Cable summary for the report; status is NOT_CHECKED when no drop is known."""
+        def status(vd: Optional[float], limit: float) -> str:
+            if vd is None:
+                return "NOT_CHECKED"
+            return "PASS" if vd <= limit else "FAIL"
+
         if data.dc_cable_size_mm2:
             self.cables.append(CableInfo(
                 cable_type="DC String Cable",
                 size_mm2=data.dc_cable_size_mm2,
                 voltage_drop_percent=data.dc_voltage_drop_percent,
-                max_allowed_vd=3.0,
-                status="PASS" if (data.dc_voltage_drop_percent or 0) <= 3.0 else "FAIL",
+                max_allowed_vd=DC_VD_LIMIT_PCT,
+                status=status(data.dc_voltage_drop_percent, DC_VD_LIMIT_PCT),
             ))
-        
         if data.ac_cable_size_mm2:
             self.cables.append(CableInfo(
                 cable_type="AC Main Cable",
                 size_mm2=data.ac_cable_size_mm2,
                 voltage_drop_percent=data.ac_voltage_drop_percent,
-                max_allowed_vd=3.0,
-                status="PASS" if (data.ac_voltage_drop_percent or 0) <= 3.0 else "FAIL",
+                max_allowed_vd=AC_VD_LIMIT_INV_PCT,
+                status=status(data.ac_voltage_drop_percent, AC_VD_LIMIT_INV_PCT),
             ))
 
 

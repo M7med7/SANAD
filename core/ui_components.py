@@ -20,13 +20,11 @@ def header(project_name: str):
 def render_map(
     lat: float, lon: float, label: str | None, height: int = 320, zoom: int = 6
 ):
-    import folium
-    import streamlit.components.v1 as components
 
     m = folium.Map(
         location=[lat, lon],
         zoom_start=zoom,
-        tiles="CartoDB Positron",
+        tiles="OpenStreetMap",  # CartoDB basemaps now require an API key
         control_scale=True,
     )
 
@@ -118,7 +116,6 @@ def weather_summary(
     )
 
 
-import streamlit as st
 
 
 def result_card(

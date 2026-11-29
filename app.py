@@ -6,6 +6,9 @@ Multi-stage PV design review pipeline.
 """
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()  # local .env; on Streamlit Cloud, secrets arrive as env vars
 
 from core.state import (
     init_state, 
@@ -13,11 +16,10 @@ from core.state import (
     set_upload,
     set_multiple_uploads,
     clear_upload, 
-    get_upload,
-    get_multiple_uploads,
     is_upload_ready,
     all_required_uploads_ready,
 )
+from core.access import require_access
 from core.theme import apply_theme
 from core.ui_components import header, render_map, weather_summary
 from core.weather import fetch_current_weather, fetch_design_climate, geocode_list
@@ -34,6 +36,7 @@ st.set_page_config(
 )
 
 apply_theme()
+require_access()
 init_state()
 
 header("SANAD")

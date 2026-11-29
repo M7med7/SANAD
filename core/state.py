@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import streamlit as st
 from typing import Any, Dict, List
-import pandas as pd
 
 
 # -------------------------------------------------------------------

@@ -6,12 +6,12 @@ Generates comprehensive compliance reports with ALL data from the review.
 from __future__ import annotations
 import io
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm, cm
+from reportlab.lib.units import cm
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
@@ -20,10 +20,8 @@ from reportlab.platypus import (
     TableStyle,
     PageBreak,
     HRFlowable,
-    ListFlowable,
-    ListItem,
 )
-from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT, TA_JUSTIFY
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 
 from core.pipelines.extraction_pipeline import MergedExtraction
 from core.pipelines.analysis_pipeline import AnalysisResult, Issue, Severity, StandardCompliance
@@ -61,6 +59,7 @@ def get_custom_styles():
     add_style('ReportTitle',
         parent=styles['Heading1'],
         fontSize=28,
+        leading=34,
         textColor=COLORS["primary"],
         alignment=TA_CENTER,
         spaceAfter=20,
@@ -285,6 +284,7 @@ class SANADReportBuilder:
             ParagraphStyle(
                 name='CoverLogo',
                 fontSize=48,
+                leading=56,  # default leading (12pt) made the title overlap the tagline
                 textColor=COLORS["primary"],
                 alignment=TA_CENTER,
                 fontName='Helvetica-Bold',
@@ -537,7 +537,13 @@ class SANADReportBuilder:
         ac_vd = calc.get("ac_voltage_drop_pct")
         if ac_vd is not None:
             status = "PASS" if ac_vd <= 3.0 else "WARNING"
-            key_data.append(["AC Voltage Drop", f"{ac_vd:.2f}%", "≤ 3.0%", status])
+            if calc.get("ac_runs_checked"):
+                # Worst inverter → combiner → MDB path vs the sum of the segment limits
+                path_limit = 3.0 + 1.5
+                status = "PASS" if ac_vd <= path_limit else "WARNING"
+                key_data.append(["AC Voltage Drop (worst path)", f"{ac_vd:.2f}%", f"≤ {path_limit:.1f}%", status])
+            else:
+                key_data.append(["AC Voltage Drop", f"{ac_vd:.2f}%", "≤ 3.0%", status])
         
         total_vd = calc.get("total_voltage_drop_pct")
         if total_vd is not None:
@@ -600,7 +606,7 @@ class SANADReportBuilder:
             ["Isc", f"{self.merged.module_isc_a} A" if self.merged.module_isc_a else "N/A"],
             ["Vmp", f"{self.merged.module_vmp_v} V" if self.merged.module_vmp_v else "N/A"],
             ["Imp", f"{self.merged.module_imp_a} A" if self.merged.module_imp_a else "N/A"],
-            ["Temp Coeff (Voc)", f"{self.merged.temp_coeff_voc}%/°C" if self.merged.temp_coeff_voc else "N/A"],
+            ["Temp Coeff (Voc)", f"{self.merged.temp_coeff_voc * 100:.3f} %/°C" if self.merged.temp_coeff_voc else "N/A"],
         ]
         
         pv_table = Table(pv_data, colWidths=[4.5*cm, 4*cm])

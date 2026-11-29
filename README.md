@@ -1,197 +1,110 @@
+# SANAD — PV Design Review Platform
+
+**SANAD (Smart Automated Network for Auditing and Design Compliance)** reviews early-stage
+photovoltaic designs before procurement and construction. Upload the single-line diagram,
+module and inverter datasheets, and the AC cable sizing workbook; SANAD extracts the
+electrical parameters, pulls 10 years of site climate data, runs IEC / SEC design checks,
+and exports a PDF review report and a Bill of Materials.
+
+🏆 1st place, Energy Track — Futurethon 2026.
 
 ---
 
-# SANAD PV Design Review Platform
-
-**SANAD (Smart Automated Network for Auditing and Design Compliance)** is an engineering-focused web platform designed to automate early-stage photovoltaic (PV) design reviews.
-
-The system performs intelligent checks on submitted PV designs to detect technical risks, design inconsistencies, and regulatory gaps **before construction or procurement**.
-
----
-
-##  Project Overview
-
-SANAD provides an automated, location-aware PV design audit by combining:
-
-* Site-specific climate data
-* Manufacturer electrical parameters
-* Engineering logic based on PV design standards
-
-The platform helps engineers and decision-makers identify potential issues early, reducing redesign cost, safety risks, and approval delays.
-
----
-
-## Key Features
-
-### 1. Site-Based Climate Analysis
-
-* Search and select project location
-* Automatic retrieval of:
-
-  * Current ambient temperature
-  * Historical minimum temperature (last 10 years)
-* Climate-aware electrical evaluation
-
-### 2. Document Intake
-
-* Upload **Single-Line Diagram (SLD)** (PDF)
-* Upload **Bill of Materials (BoM)** (Excel)
-* Automatic extraction of key electrical parameters
-
-### 3. Engineering Review (Stage 2)
-
-* **BoM vs SLD consistency check**
-
-  * Detects mismatches in inverter voltage and string configuration
-  * Visual status: MATCH / WARNING
-
-* **Cold Weather Overvoltage Assessment**
-
-  * Calculates string voltage at minimum temperature
-  * Identifies inverter DC overvoltage risk
-  * Generates mitigation recommendations
-
-* **Saudi / IEC Standards Snapshot**
-
-  * Highlights compliant checks
-  * Lists gaps requiring engineering validation
-
-### 4. Automated Report Generation
-
-* One-click export of a professional **SANAD Design Review Report (PDF)**
-* Includes:
-
-  * Project information
-  * Key electrical numbers
-  * Risk summary
-  * Compliance snapshot
-  * Engineering recommendations
-
----
-
-## Engineering Logic
-
-SANAD applies industry-recognized PV engineering principles, including:
-
-* Temperature-adjusted open-circuit voltage (Voc cold calculation)
-* String sizing verification against inverter DC maximum limits
-* Conservative design assumptions using historical climate data
-* Best-effort SLD text extraction (with OCR readiness)
-
-> Note: Scanned SLD drawings require OCR/Vision modules for full automation.
-
----
-
-## Project Structure
+## How it works
 
 ```
-SANAD/
-│
-├── app.py                     # Main Streamlit application
-│
-├── core/
-│   ├── stage2.py              # Engineering review & UI rendering
-│   ├── review.py              # Engineering logic and checks
-│   ├── weather.py             # Climate and geocoding services
-│   ├── report.py              # PDF report generation
-│   ├── theme.py               # UI theme and styling
-│   ├── state.py               # Session state management
-│   └── ui_components.py       # Reusable UI elements
-│
-│
-├── requirements.txt
-└── README.md
+Stage 1  Site + documents
+         ├─ Open-Meteo geocoding and 10-year archive → Tmin, Tmax, max wind gust
+         └─ Uploads: SLD (PDF/DXF), PV datasheet(s), inverter datasheet(s), cable workbook (XLSX)
+
+Stage 2  Extraction → Analysis → Outputs
+         ├─ Google Gemini Vision reads SLD and datasheets (core/pipelines/extraction_pipeline.py)
+         ├─ Structured parser reads the AC cable workbook   (core/parsers/ac_cable_sizing.py)
+         ├─ Engineering checks + standards scoring          (core/pipelines/analysis_pipeline.py)
+         └─ PDF report and BoM                               (core/pipelines/report_generator.py, bom_*.py)
 ```
 
----
+All formulas live in [`core/pv_calcs.py`](core/pv_calcs.py) and are unit-tested.
 
-## Technologies Used
+## Engineering checks
 
-* **Python 3.10+**
-* **Streamlit** — interactive engineering interface
-* **Pandas / NumPy** — data processing
-* **Open-Meteo API** — climate and geolocation data
-* **ReportLab** — PDF generation
-* **Folium** — site visualization
+| Check | Method | Limit |
+|---|---|---|
+| Max string voltage (cold) | `Voc × (1 + β(Tmin − 25)) × modules`, cell = ambient Tmin (sunrise) | ≤ inverter DC max, warn < 5 % margin (IEC 62548) |
+| MPPT window, hot | NOCT cell temperature `Tamb + (NOCT − 20)/800 × 1000`, Vmp coeff −0.37 %/°C | ≥ MPPT min |
+| MPPT window, cold | Vmp at Tmin | ≤ MPPT max |
+| DC/AC ratio | DC capacity (SLD, or Pmax × modules) ÷ (inverter AC × count) | 1.0 – 1.3 |
+| AC voltage drop | Per run, recomputed as `Z·I·L / (10·V·n)` and compared to the workbook | inverter→combiner ≤ 3 %, combiner→MDB ≤ 1.5 % |
+| Wind (screening) | Gust dynamic pressure `0.613·v²` vs module design load (2400 Pa ÷ 1.5) | ≤ 1600 Pa |
+| Site | Coastal (IEC 61701 / ISO 12944 C5), high temperature derating | advisory |
 
----
+Items SANAD cannot verify from the uploaded documents (protection coordination,
+anti-islanding certification) are reported as **NOT CHECKED**, never as passed.
 
-## How to Run the Project
+## Run locally
 
-### 1. Install dependencies
+Requires Python 3.11+.
 
 ```bash
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-```
-
-### 2. Run the application
-
-```bash
+cp .env.example .env        # then put your Gemini key in .env
 streamlit run app.py
 ```
 
-### 3. Open in browser
+Get a Gemini API key at <https://aistudio.google.com/apikey>.
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `GOOGLE_API_KEY` | yes | Gemini API key for document extraction |
+| `GEMINI_MODEL` | no | Force a model ID; by default SANAD picks the newest supported Flash model the key can use |
+| `APP_PASSWORD` | no | If set, visitors must enter it before using the app (protects your API quota on a public URL) |
+| `LOW_AI_MODE` | no | `true` fills missing fields from PDF text before relying on AI |
+
+## Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+Tests cover the formulas (hand-calculated expected values), every analysis check, and the
+cable workbook parser against `tests/AC Cable_Sizing_Equations.xlsx`.
+
+## Deploy (Streamlit Community Cloud)
+
+1. Push this repository to GitHub.
+2. At <https://share.streamlit.io> choose **Create app → Deploy a public app from GitHub**,
+   select the repository, branch `main`, main file `app.py`.
+3. Under **Advanced settings → Secrets** add:
+   ```toml
+   GOOGLE_API_KEY = "your-key"
+   APP_PASSWORD = "an-access-code"   # optional but recommended
+   ```
+4. Deploy. Secrets stay server-side; they are never sent to the browser.
+
+## Limitations
+
+- Extraction quality depends on the drawings; always confirm extracted values in the debug panel.
+- The wind check is a screening check (no pressure coefficients or return period); structural
+  design must follow SBC 301.
+- DC voltage drop is only checked when the cable workbook provides it.
+- SANAD supports engineering review; it does not replace detailed design, manufacturer
+  verification, or authority approval.
+
+## Project structure
 
 ```
-http://localhost:8501
+app.py                       Streamlit entry point (Stage 1 UI)
+core/
+  stage2.py                  Stage 2 UI: extraction, results, exports
+  pv_calcs.py                Pure engineering formulas
+  gemini_client.py           Gemini access, model selection, error handling
+  access.py                  Optional APP_PASSWORD gate
+  parsers/ac_cable_sizing.py AC cable workbook parser
+  pipelines/                 extraction, analysis, report, BoM
+  weather.py                 Open-Meteo climate data
+  state.py, theme.py, ui_components.py
+tests/                       pytest suite and sample inputs
+data/pdfs/                   Sample project drawings
 ```
-
----
-
-## Output Example
-
-* SANAD PV Design Review Report (PDF)
-* Engineering summary
-* Key electrical numbers
-* Compliance snapshot
-* Clear recommendations
-
----
-
-## Intended Users
-
-* PV Design Engineers
-* Solar EPC Companies
-* Engineering Consultants
-* Technical Review Committees
-* Renewable Energy Innovation Programs
-
----
-
-## Disclaimer
-
-This tool provides an **automated preliminary engineering review** intended to support technical decision-making.
-
-SANAD does **not replace detailed engineering design, manufacturer verification, or final authority approval**.
-
-Final responsibility remains with the licensed design engineer and relevant regulatory bodies.
-
----
-
-## Future Enhancements
-
-* OCR / Vision-based SLD extraction
-* AI-assisted design explanation layer
-* Multi-inverter and multi-MPPT support
-* DC cable sizing and derating automation
-* Fire and safety compliance modeling
-* Integration with utility approval workflows
-
----
-
-## Project Status
-
-Functional prototype
-Engineering logic validated
-Corporate-ready UI
-Advanced automation under future development
-
----
-
-## Project Name
-
-**SANAD**
-*Smart Automated Network for Auditing and Design Compliance*
-
----
-
