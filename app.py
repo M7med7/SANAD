@@ -324,7 +324,7 @@ if st.session_state["stage"] == 1:
 
         # Manual Tmin fallback
         if st.session_state.get("place") and st.session_state.get("tmin") is None:
-            st.warning("Could not fetch historical Tmin. Please enter manually.")
+            st.info("Climate services (Open-Meteo and NASA POWER) are both unreachable right now. Set the design minimum temperature, or try Set Site again in a minute.")
             manual_tmin = st.number_input(
                 "Design Tmin (C)",
                 min_value=-20.0,
