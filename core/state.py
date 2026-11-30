@@ -190,7 +190,7 @@ def is_upload_ready(key: str) -> bool:
 
 def all_required_uploads_ready() -> bool:
     """Check if all required uploads are present."""
-    required = ["sld", "pv_datasheet", "inverter_datasheet", "cable_sizing"]
+    required = ["sld"]  # everything else is filled from documents, derivations or typical values
     return all(is_upload_ready(k) for k in required)
 
 

@@ -56,21 +56,24 @@ UPLOAD_CONFIG = {
     "pv_datasheet": {
         "label": "PV Module Datasheet",
         "type": ["pdf"],
-        "required": True,
+        "required": False,
+        "recommended": True,
         "multiple": True,  # Multiple datasheets allowed
         "help": "Manufacturer datasheet(s) with Voc, Isc, temperature coefficients",
     },
     "inverter_datasheet": {
         "label": "Inverter Datasheet",
         "type": ["pdf"],
-        "required": True,
+        "required": False,
+        "recommended": True,
         "multiple": True,  # Multiple inverter datasheets allowed
         "help": "Manufacturer datasheet(s) with DC input specs, MPPT range",
     },
     "cable_sizing": {
         "label": "Cable Sizing Calculations",
         "type": ["xlsx", "xls"],
-        "required": True,
+        "required": False,
+        "recommended": True,
         "multiple": True,  # Multiple cable sheets allowed
         "help": "AC/DC cable sizing with voltage drop calculations",
     },
@@ -210,19 +213,20 @@ if st.session_state["stage"] == 1:
     with right:
         st.markdown('<div class="sg-h2">Project Documents</div>', unsafe_allow_html=True)
         
-        # Required uploads section
-        st.markdown("**Required Documents:**")
-        
+        # Main uploads: the SLD is required; datasheets and cable sizing improve accuracy
+        st.caption("Only the SLD is required. Datasheets and cable sizing make the review more precise.")
+
         for key, config in UPLOAD_CONFIG.items():
-            if not config["required"]:
+            if not (config["required"] or config.get("recommended")):
                 continue
+            tag = "required" if config["required"] else "recommended"
             
             accept_multiple = config.get("multiple", False)
             
             if accept_multiple:
                 # Multiple file uploader
                 uploaded_files = st.file_uploader(
-                    f"{config['label']} — required",
+                    f"{config['label']} — {tag}",
                     type=config["type"],
                     help=config["help"],
                     key=f"upload_{key}",
@@ -253,7 +257,7 @@ if st.session_state["stage"] == 1:
             else:
                 # Single file uploader (SLD only)
                 uploaded_file = st.file_uploader(
-                    f"{config['label']} — required",
+                    f"{config['label']} — {tag}",
                     type=config["type"],
                     help=config["help"],
                     key=f"upload_{key}",
@@ -270,7 +274,7 @@ if st.session_state["stage"] == 1:
         # Optional uploads section
         with st.expander("Optional Documents"):
             for key, config in UPLOAD_CONFIG.items():
-                if config["required"]:
+                if config["required"] or config.get("recommended"):
                     continue
                 
                 accept_multiple = config.get("multiple", False)

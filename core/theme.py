@@ -180,7 +180,10 @@ div.stButton > button,
 }
 
 div.stButton > button[kind="primary"],
-[data-testid="baseButton-primary"]{
+div.stFormSubmitButton > button,
+[data-testid="stFormSubmitButton"] button,
+[data-testid="baseButton-primary"],
+[data-testid="stBaseButton-primaryFormSubmit"]{
   background: linear-gradient(135deg,#5FAF9E,#7CCFC1) !important;
   border: 0 !important;
   color: #06362E !important;
@@ -189,6 +192,7 @@ div.stButton > button[kind="primary"],
 
 /* Hover */
 div.stButton > button:hover,
+div.stFormSubmitButton > button:hover,
 [data-testid="stFileUploader"] button:hover{
   background: linear-gradient(135deg,#7CCFC1,#9FE3D6) !important;
   transform: translateY(-1px);
@@ -353,6 +357,21 @@ div[data-baseweb="input"]{
   color: rgba(233,255,250,0.96);
 }
 
+
+/* Phones: metric rows (KPI numbers) stay two per row instead of stacking one per row.
+   Only rows made of metrics are affected; upload and form layouts stack as usual. */
+@media (max-width: 640px){
+  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]){
+    flex-wrap: wrap !important;
+    gap: 0.75rem 1rem !important;
+  }
+  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"]{
+    flex: 1 1 calc(50% - 1rem) !important;
+    min-width: calc(50% - 1rem) !important;
+    width: calc(50% - 1rem) !important;
+  }
+  [data-testid="stMetricValue"]{ font-size: 1.6rem !important; }
+}
 </style>
 """,
         unsafe_allow_html=True,

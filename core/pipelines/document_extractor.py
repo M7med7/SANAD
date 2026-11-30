@@ -73,7 +73,6 @@ def extract_document(
     file_bytes: bytes,
     doc_type: str,
     file_name: Optional[str] = None,
-    use_ocr: bool = False,  # kept for call-site compatibility; Gemini reads PDFs natively
     target_wp: Optional[float] = None,
 ):
     """Return (extraction, source_label) for one uploaded document."""

@@ -15,7 +15,8 @@ and exports a PDF review report and a Bill of Materials.
 ```
 Stage 1  Site + documents
          ├─ Open-Meteo geocoding and 10-year archive → Tmin, Tmax, max wind gust
-         └─ Uploads: SLD (PDF/DXF), PV datasheet(s), inverter datasheet(s), cable workbook (XLSX)
+         └─ Uploads: SLD (PDF/DXF, required); PV and inverter datasheets and the cable
+            workbook (XLSX) are optional and make the review more precise
 
 Stage 2  Extraction → Confirm values → Analysis → Outputs
          ├─ Google Gemini Vision reads SLD and datasheets (core/pipelines/extraction_pipeline.py)

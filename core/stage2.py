@@ -62,33 +62,31 @@ def render_stage2():
 
 
 def _render_extraction_step():
-    """Render the extraction step."""
+    """Show which documents were provided and start the analysis."""
     st.markdown("### Document Analysis")
 
     upload_info = [
-        ("sld", "SLD"),
-        ("pv_datasheet", "PV Datasheet"),
-        ("inverter_datasheet", "Inverter Datasheet"),
-        ("cable_sizing", "Cable Sizing"),
+        ("sld", "SLD", True),
+        ("pv_datasheet", "PV Datasheet", False),
+        ("inverter_datasheet", "Inverter Datasheet", False),
+        ("cable_sizing", "Cable Sizing", False),
     ]
     cols = st.columns(4)
-    for i, (key, name) in enumerate(upload_info):
+    for i, (key, name, required) in enumerate(upload_info):
         with cols[i]:
             files = get_multiple_uploads(key)
             if files:
                 st.success(f"✓ {name}")
                 st.caption(f"{len(files)} file(s)")
-            else:
+            elif required:
                 st.error(f"✗ {name}")
+            else:
+                st.info(f"{name}")
+                st.caption("Not provided: typical values will be used")
 
     st.markdown("---")
-    use_ocr = st.checkbox(
-        "Enable OCR Pipeline (slower but more accurate)",
-        value=False,
-        help="OCR extracts raw text from PDFs. Enable if Vision alone doesn't work.",
-    )
     if st.button("🔬 Analyze Documents", type="primary", use_container_width=True):
-        _run_extraction_with_progress(use_ocr=use_ocr)
+        _run_extraction_with_progress()
 
 
 def _pick_file(files: list, preferred_exts=("dxf", "pdf")) -> dict:
@@ -103,14 +101,14 @@ def _pick_file(files: list, preferred_exts=("dxf", "pdf")) -> dict:
 
 
 def _extract_many(session: ExtractionSession, files: list, doc_type: str, label: str,
-                  log, use_ocr: bool, target_wp: Optional[float] = None) -> list:
+                  log, target_wp: Optional[float] = None) -> list:
     results = []
     for i, f in enumerate(files):
         if not f.get("bytes"):
             continue
         try:
             result, source = extract_document(session, f["bytes"], doc_type, f.get("name"),
-                                              use_ocr=use_ocr, target_wp=target_wp)
+                                              target_wp=target_wp)
             results.append(result)
             st.session_state["extraction_sources"][f"{label} {i + 1}"] = source
             log.append(f"✅ {label} {i + 1}: {result.notes or 'read'}")
@@ -120,7 +118,7 @@ def _extract_many(session: ExtractionSession, files: list, doc_type: str, label:
     return results
 
 
-def _run_extraction_with_progress(use_ocr: bool = False):
+def _run_extraction_with_progress():
     """Extract every document, merge, and hand over to the confirmation step."""
     progress = st.progress(0, text="Starting extraction...")
     session = ExtractionSession()
@@ -133,19 +131,19 @@ def _run_extraction_with_progress(use_ocr: bool = False):
         sld = _pick_file(get_multiple_uploads("sld"))
         sld_data = SLDExtraction()
         if sld.get("bytes"):
-            found = _extract_many(session, [sld], "sld", "SLD", log, use_ocr)
+            found = _extract_many(session, [sld], "sld", "SLD", log)
             sld_data = found[0] if found else sld_data
 
         # ===== STEP 2: PV datasheets (pick the power class shown on the SLD) =====
         progress.progress(30, text="[2/4] Processing PV Datasheets...")
         pv_list = _extract_many(session, get_multiple_uploads("pv_datasheet") or [], "pv",
-                                "PV datasheet", log, use_ocr, target_wp=sld_data.pv_module_power_w)
+                                "PV datasheet", log, target_wp=sld_data.pv_module_power_w)
         pv_data = _merge_pv_extractions(pv_list)
 
         # ===== STEP 3: Inverter datasheets =====
         progress.progress(55, text="[3/4] Processing Inverter Datasheets...")
         inv_list = _extract_many(session, get_multiple_uploads("inverter_datasheet") or [], "inverter",
-                                 "Inverter datasheet", log, use_ocr)
+                                 "Inverter datasheet", log)
         inverter_data = _merge_inverter_extractions(inv_list)
 
         # ===== STEP 4: Cable sizing =====
@@ -210,8 +208,8 @@ def _int(label: str, value, key: str, required: bool = False, typical: bool = Fa
 def _render_confirm_step():
     merged: MergedExtraction = st.session_state["pending_merged"]
     st.markdown("### Confirm design values")
-    st.caption("Values read from your documents. Check them, fill any blanks, then run the review. "
-               "Fields marked * are needed for the voltage checks.")
+    st.caption("Values read from your documents. Check them, adjust anything you know better, then run the "
+               "review. Fields marked * drive the voltage checks.")
 
     typical = set(merged.assumed_fields or [])
     if typical:
@@ -392,7 +390,7 @@ def _render_standards_compliance(standards: List):
         status = "❌ NON-COMPLIANT"
     
     st.markdown(f"""
-    <div style="background: linear-gradient(90deg, {color}40 {overall_pct}%, #e0e0e0 {overall_pct}%); 
+    <div style="background: linear-gradient(90deg, {color}40 {overall_pct}%, rgba(255,255,255,0.04) {overall_pct}%); 
                 padding: 20px; border-radius: 12px; margin-bottom: 25px; border: 2px solid {color};">
         <div style="display: flex; justify-content: space-between; align-items: center;">
             <h3 style="margin:0; color: #fff;">{status}</h3>
@@ -469,43 +467,39 @@ def _render_standards_compliance(standards: List):
 
 
 def _render_extracted_data(merged: MergedExtraction):
-    """Render extracted data with proper formatting."""
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.markdown("#### PV Module")
-        st.text(f"Model: {merged.module_model or 'N/A'}")
-        st.text(f"Pmax: {merged.module_pmax_w}W" if merged.module_pmax_w else "Pmax: N/A")
-        st.text(f"Voc: {merged.module_voc_v}V" if merged.module_voc_v else "Voc: N/A")
-        st.text(f"Isc: {merged.module_isc_a}A" if merged.module_isc_a else "Isc: N/A")
-        st.text(f"Vmp: {merged.module_vmp_v}V" if merged.module_vmp_v else "Vmp: N/A")
-        st.text(f"Temp Coeff: {merged.temp_coeff_voc * 100:.3f} %/°C" if merged.temp_coeff_voc else "Temp Coeff: N/A")
-    
-    with col2:
-        st.markdown("#### Inverter")
-        st.text(f"Model: {merged.inverter_model or 'N/A'}")
-        st.text(f"DC Max: {merged.inverter_dc_max_voltage_v}V" if merged.inverter_dc_max_voltage_v else "DC Max: N/A")
-        st.text(f"MPPT Range: {merged.inverter_mppt_min_v}-{merged.inverter_mppt_max_v}V" if merged.inverter_mppt_min_v else "MPPT Range: N/A")
-    
-    st.markdown("#### System Configuration")
-    
-    capacity_str = f"{merged.system_capacity_kw:.0f}" if merged.system_capacity_kw else "N/A"
-    mps_str = str(merged.modules_per_string) if merged.modules_per_string else "N/A"
-    strings_str = str(int(merged.total_strings)) if merged.total_strings else "N/A"
-    
-    st.text(f"System Capacity: {capacity_str} kW")
-    st.text(f"Modules/String: {mps_str}")
-    st.text(f"Total Strings: {strings_str}")
-    st.text(f"Location: {merged.location or 'N/A'}")
-    st.text(f"Design Temp Range: {merged.tmin_c}°C to {merged.tmax_c}°C")
-    
-    st.markdown("#### Applicable Standards")
-    st.markdown("""
-    - **IEC 62548:2016** - PV Array Design Requirements
-    - **IEC 62109-1/2** - Inverter Safety
-    - **SEC Connection v3** - Saudi Grid Connection
-    - **SEC Best Practice v2** - PV Design Guidelines
-    """)
+    """Design inputs used by the review, with units; typical values are marked."""
+    typical = set(merged.assumed_fields or [])
+
+    def row(label: str, field: str, fmt: str, value=None):
+        value = getattr(merged, field) if value is None else value
+        shown = "N/A" if value in (None, "") else (fmt.format(value) if fmt else str(value))
+        return {"Input": label, "Value": shown, "Source": "typical value" if field in typical else "documents"}
+
+    tc = merged.temp_coeff_voc * 100 if merged.temp_coeff_voc is not None else None
+    rows = [
+        row("Module model", "module_model", ""),
+        row("Module Pmax", "module_pmax_w", "{:.0f} W"),
+        row("Module Voc", "module_voc_v", "{:.2f} V"),
+        row("Module Vmp", "module_vmp_v", "{:.2f} V"),
+        row("Module Isc", "module_isc_a", "{:.2f} A"),
+        row("Voc temp. coefficient", "temp_coeff_voc", "{:.3f} %/°C", value=tc),
+        row("Inverter model", "inverter_model", ""),
+        row("Inverter DC max", "inverter_dc_max_voltage_v", "{:.0f} V"),
+        row("MPPT range min", "inverter_mppt_min_v", "{:.0f} V"),
+        row("MPPT range max", "inverter_mppt_max_v", "{:.0f} V"),
+        row("Inverters", "inverter_count", "{:d}"),
+        row("Total AC power", "inverter_total_ac_kw", "{:.0f} kW"),
+        row("DC capacity", "system_capacity_kw", "{:.0f} kWp"),
+        row("Modules per string", "modules_per_string", "{:d}"),
+        row("Total strings", "total_strings", "{:d}"),
+    ]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.caption(f"Site: {merged.location or 'N/A'}")
+
+    standards = st.session_state.get("standards_compliance", [])
+    checked = [f"**{s.standard_code}**: {s.standard_name}" for s in standards if s.checks_total]
+    if checked:
+        st.markdown("**Standards checked:** " + " · ".join(checked))
 
 
 def _render_review_results():
@@ -525,6 +519,10 @@ def _render_review_results():
         st.warning("⚠️ **REVIEW REQUIRED** - Issues need attention")
     else:
         st.error("❌ **DESIGN REJECTED** - Critical issues must be fixed")
+
+    if merged and merged.assumed_fields:
+        st.caption("Typical values used for: " + ", ".join(assumed_labels(merged))
+                   + ". Upload the datasheets or edit the values to review the actual design.")
     
     # Key Metrics
     st.markdown("### Key Calculations")
@@ -533,8 +531,8 @@ def _render_review_results():
     with col1:
         voc_cold = calculated.get("string_voc_at_tmin")
         inv_max = merged.inverter_dc_max_voltage_v if merged else None
-        delta = f"vs {inv_max}V max" if inv_max else ""
-        st.metric("String Voc at Tmin", f"{voc_cold:.0f} V" if voc_cold else "N/A", delta=delta)
+        headroom = f"{inv_max - voc_cold:+.0f} V to {inv_max:.0f} V limit" if voc_cold and inv_max else None
+        st.metric("String Voc at Tmin", f"{voc_cold:.0f} V" if voc_cold else "N/A", delta=headroom)
     
     with col2:
         margin = calculated.get("voltage_margin_pct")
@@ -548,14 +546,17 @@ def _render_review_results():
         total_vd = calculated.get("total_voltage_drop_pct")
         st.metric("Total Voltage Drop", f"{total_vd:.2f}%" if total_vd is not None else "N/A")
 
-    # Wind info (info only)
-    wind_cols = st.columns(2)
-    with wind_cols[0]:
-        cw = calculated.get("current_wind_speed_kmh")
-        st.metric("Current Wind", f"{cw:.1f} km/h" if cw is not None else "N/A")
-    with wind_cols[1]:
-        mw = calculated.get("max_wind_speed_kmh")
-        st.metric("Max Wind (10y)", f"{mw:.1f} km/h" if mw is not None else "N/A")
+    # Site conditions, aligned with the grid above
+    site_cols = st.columns(4)
+    site = [
+        ("Design Tmin", merged.tmin_c if merged else None, "{:.1f} °C"),
+        ("Design Tmax", merged.tmax_c if merged else None, "{:.1f} °C"),
+        ("Max Wind Gust (10y)", calculated.get("max_wind_speed_kmh"), "{:.0f} km/h"),
+        ("Cell Temp. (hot)", calculated.get("cell_temp_at_tmax"), "{:.0f} °C"),
+    ]
+    for col, (label, value, fmt) in zip(site_cols, site):
+        with col:
+            st.metric(label, fmt.format(value) if value is not None else "N/A")
 
     # BoM inline summary (keeps same visual language)
     st.markdown("### Bill of Materials (auto-generated)")
@@ -623,7 +624,7 @@ def _render_review_results():
                 st.info(f"💡 **Recommendation:** {issue['recommendation']}")
     
     # Extracted Data
-    with st.expander("📊 Extracted Data Summary", expanded=True):
+    with st.expander("📊 Design Inputs", expanded=False):
         if merged:
             _render_extracted_data(merged)
     
