@@ -43,6 +43,7 @@ from core.pipelines.analysis_pipeline import (
     run_analysis_pipeline,
     Severity,
 )
+from core.fill_gaps import assumed_labels, complete_design
 from core.pipelines.document_extractor import ExtractionSession, extract_document
 from core.pipelines.bom_builder import build_bom_from_extraction
 from core.pipelines.bom_generator import generate_bom_file
@@ -177,7 +178,7 @@ def _run_extraction_with_progress(use_ocr: bool = False):
 
         progress.progress(100, text="✅ Documents read")
         st.session_state["extraction_log"] = log
-        st.session_state["pending_merged"] = merged
+        st.session_state["pending_merged"] = complete_design(merged)
         st.rerun()
 
     except Exception as e:  # noqa: BLE001 - surfaced to the user with a trace
@@ -190,21 +191,20 @@ def _run_extraction_with_progress(use_ocr: bool = False):
 # -------------------------------------------------------------------
 # Confirmation step: every value is shown, editable, before the review runs
 # -------------------------------------------------------------------
-_REQUIRED = {"module_voc_v": "Module Voc", "modules_per_string": "Modules per string",
-             "inverter_dc_max_voltage_v": "Inverter DC max voltage", "tmin_c": "Design Tmin"}
+_TYPICAL_HELP = "Typical value: not found in the uploaded documents. Edit it if you know the actual value."
 
 
-def _num(label: str, value, key: str, step: float = 0.1, fmt: str = "%.2f", required: bool = False):
+def _num(label: str, value, key: str, step: float = 0.1, fmt: str = "%.2f", required: bool = False,
+         typical: bool = False):
     shown = f"{label} *" if required else label
     return st.number_input(shown, value=value, step=step, format=fmt, key=key,
-                           placeholder="Not found in documents" if value is None else None)
+                           help=_TYPICAL_HELP if typical else None)
 
 
-def _int(label: str, value, key: str, required: bool = False):
+def _int(label: str, value, key: str, required: bool = False, typical: bool = False):
     shown = f"{label} *" if required else label
     return st.number_input(shown, value=int(value) if value is not None else None, step=1, format="%d",
-                           key=key, min_value=0,
-                           placeholder="Not found in documents" if value is None else None)
+                           key=key, min_value=0, help=_TYPICAL_HELP if typical else None)
 
 
 def _render_confirm_step():
@@ -213,9 +213,9 @@ def _render_confirm_step():
     st.caption("Values read from your documents. Check them, fill any blanks, then run the review. "
                "Fields marked * are needed for the voltage checks.")
 
-    missing = [name for f, name in _REQUIRED.items() if getattr(merged, f) is None]
-    if missing:
-        st.warning("Not found in the documents: " + ", ".join(missing))
+    typical = set(merged.assumed_fields or [])
+    if typical:
+        st.caption("Typical values used for: " + ", ".join(assumed_labels(merged)))
 
     tc_pct = merged.temp_coeff_voc * 100 if merged.temp_coeff_voc is not None else merged.temp_coeff_voc_raw
 
@@ -224,28 +224,28 @@ def _render_confirm_step():
         with c1:
             st.markdown("**PV module**")
             module_model = st.text_input("Model", value=merged.module_model or "", key="cf_module_model")
-            pmax = _num("Pmax (W)", merged.module_pmax_w, "cf_pmax", step=5.0, fmt="%.0f")
-            voc = _num("Voc (V)", merged.module_voc_v, "cf_voc", required=True)
-            vmp = _num("Vmp (V)", merged.module_vmp_v, "cf_vmp")
-            isc = _num("Isc (A)", merged.module_isc_a, "cf_isc")
-            tc = _num("Voc temp. coefficient (%/°C)", tc_pct, "cf_tc", step=0.01, fmt="%.3f")
+            pmax = _num("Pmax (W)", merged.module_pmax_w, "cf_pmax", step=5.0, fmt="%.0f", typical="module_pmax_w" in typical)
+            voc = _num("Voc (V)", merged.module_voc_v, "cf_voc", required=True, typical="module_voc_v" in typical)
+            vmp = _num("Vmp (V)", merged.module_vmp_v, "cf_vmp", typical="module_vmp_v" in typical)
+            isc = _num("Isc (A)", merged.module_isc_a, "cf_isc", typical="module_isc_a" in typical)
+            tc = _num("Voc temp. coefficient (%/°C)", tc_pct, "cf_tc", step=0.01, fmt="%.3f", typical="temp_coeff_voc" in typical)
         with c2:
             st.markdown("**Inverter**")
             inverter_model = st.text_input("Model", value=merged.inverter_model or "", key="cf_inv_model")
             vmax = _num("DC max voltage (V)", merged.inverter_dc_max_voltage_v, "cf_vmax", step=50.0,
-                        fmt="%.0f", required=True)
-            mppt_min = _num("MPPT min (V)", merged.inverter_mppt_min_v, "cf_mppt_min", step=10.0, fmt="%.0f")
-            mppt_max = _num("MPPT max (V)", merged.inverter_mppt_max_v, "cf_mppt_max", step=10.0, fmt="%.0f")
-            inv_count = _int("Number of inverters", merged.inverter_count, "cf_inv_count")
+                        fmt="%.0f", required=True, typical="inverter_dc_max_voltage_v" in typical)
+            mppt_min = _num("MPPT min (V)", merged.inverter_mppt_min_v, "cf_mppt_min", step=10.0, fmt="%.0f", typical="inverter_mppt_min_v" in typical)
+            mppt_max = _num("MPPT max (V)", merged.inverter_mppt_max_v, "cf_mppt_max", step=10.0, fmt="%.0f", typical="inverter_mppt_max_v" in typical)
+            inv_count = _int("Number of inverters", merged.inverter_count, "cf_inv_count", typical="inverter_count" in typical)
             total_ac = _num("Total inverter AC power (kW)", merged.inverter_total_ac_kw, "cf_total_ac",
-                            step=10.0, fmt="%.1f")
+                            step=10.0, fmt="%.1f", typical="inverter_total_ac_kw" in typical)
         with c3:
             st.markdown("**Array and site**")
-            mps = _int("Modules per string", merged.modules_per_string, "cf_mps", required=True)
-            strings = _int("Total strings", merged.total_strings, "cf_strings")
-            capacity = _num("DC capacity (kWp)", merged.system_capacity_kw, "cf_capacity", step=10.0, fmt="%.1f")
-            tmin = _num("Design Tmin (°C)", merged.tmin_c, "cf_tmin", step=0.5, fmt="%.1f", required=True)
-            tmax = _num("Design Tmax (°C)", merged.tmax_c, "cf_tmax", step=0.5, fmt="%.1f")
+            mps = _int("Modules per string", merged.modules_per_string, "cf_mps", required=True, typical="modules_per_string" in typical)
+            strings = _int("Total strings", merged.total_strings, "cf_strings", typical="total_strings" in typical)
+            capacity = _num("DC capacity (kWp)", merged.system_capacity_kw, "cf_capacity", step=10.0, fmt="%.1f", typical="system_capacity_kw" in typical)
+            tmin = _num("Design Tmin (°C)", merged.tmin_c, "cf_tmin", step=0.5, fmt="%.1f", required=True, typical="tmin_c" in typical)
+            tmax = _num("Design Tmax (°C)", merged.tmax_c, "cf_tmax", step=0.5, fmt="%.1f", typical="tmax_c" in typical)
 
         submitted = st.form_submit_button("Run design review →", type="primary", use_container_width=True)
 
@@ -263,6 +263,18 @@ def _render_confirm_step():
         st.rerun()
 
     if submitted:
+        edited = {
+            "module_model": module_model.strip() or None, "module_pmax_w": pmax, "module_voc_v": voc,
+            "module_vmp_v": vmp, "module_isc_a": isc, "inverter_model": inverter_model.strip() or None,
+            "inverter_dc_max_voltage_v": vmax, "inverter_mppt_min_v": mppt_min, "inverter_mppt_max_v": mppt_max,
+            "inverter_count": inv_count, "inverter_total_ac_kw": total_ac, "modules_per_string": mps,
+            "total_strings": strings, "system_capacity_kw": capacity, "tmin_c": tmin, "tmax_c": tmax,
+        }
+        # A value the user changed is theirs, not a typical value any more.
+        still_typical = [f for f in merged.assumed_fields
+                         if f not in edited or edited[f] == getattr(merged, f)]
+        if "temp_coeff_voc" in merged.assumed_fields and tc != tc_pct:
+            still_typical = [f for f in still_typical if f != "temp_coeff_voc"]
         confirmed = replace(
             merged,
             module_model=module_model.strip() or None,
@@ -275,8 +287,9 @@ def _render_confirm_step():
             modules_per_string=int(mps) if mps is not None else None,
             total_strings=int(strings) if strings is not None else None,
             system_capacity_kw=capacity, tmin_c=tmin, tmax_c=tmax,
+            assumed_fields=still_typical,
         )
-        _run_analysis(validate_extraction(confirmed))
+        _run_analysis(complete_design(validate_extraction(confirmed)))
         st.rerun()
 
 

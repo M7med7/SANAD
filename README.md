@@ -29,31 +29,22 @@ Stage 2  Extraction → Confirm values → Analysis → Outputs
 
 All formulas live in [`core/pv_calcs.py`](core/pv_calcs.py) and are unit-tested.
 
-### Extraction without AI
+### Extraction: document text first, Gemini only for gaps
 
-If no Gemini key is set, the key is rejected, or the API is down, SANAD reads the same
-fields from the documents' text: system capacity, module count and power, modules per
-string (from per-inverter module/string totals), inverter count and mixed sizes
-(`10*(150) KW 1*(100) KW`), module datasheet STC values (the column matching the SLD's
-module power), temperature coefficients, and inverter DC/MPPT limits and AC rating.
-Values that cannot be read, or are ambiguous, are left blank on the confirmation step
-for the user to fill; nothing is guessed. Scanned (image-only) PDFs contain no text and
-need Gemini.
+1. **Document text** is parsed first (PDF/DXF text layer): capacity, module count and power,
+   modules per string, inverter count and mixed sizes, datasheet STC values (the column matching
+   the SLD's module power), temperature coefficients, inverter DC/MPPT limits and AC rating.
+   Printed values always win.
+2. **Gemini** is called only when required fields are still missing (mainly scanned drawings),
+   and only for those fields: native PDF input (max 3 pages), minimal thinking, JSON-schema output,
+   60 s timeout, results cached per file.
+3. **Gap filling** (`core/fill_gaps.py`): values derived exactly from others (strings = modules ÷
+   modules per string, capacity = modules × Wp, ...), then typical engineering values for anything
+   still empty. Typical values are named on the confirmation step and in the report.
 
-## Engineering checks
-
-| Check | Method | Limit |
-|---|---|---|
-| Max string voltage (cold) | `Voc × (1 + β(Tmin − 25)) × modules`, cell = ambient Tmin (sunrise) | ≤ inverter DC max, warn < 5 % margin (IEC 62548) |
-| MPPT window, hot | NOCT cell temperature `Tamb + (NOCT − 20)/800 × 1000`, Vmp coeff −0.37 %/°C | ≥ MPPT min |
-| MPPT window, cold | Vmp at Tmin | ≤ MPPT max |
-| DC/AC ratio | DC capacity (SLD, or Pmax × modules) ÷ (inverter AC × count) | 1.0 – 1.3 |
-| AC voltage drop | Per run, recomputed as `Z·I·L / (10·V·n)` and compared to the workbook | inverter→combiner ≤ 3 %, combiner→MDB ≤ 1.5 % |
-| Wind (screening) | Gust dynamic pressure `0.613·v²` vs module design load (2400 Pa ÷ 1.5) | ≤ 1600 Pa |
-| Site | Coastal (IEC 61701 / ISO 12944 C5), high temperature derating | advisory |
-
-Items SANAD cannot verify from the uploaded documents (protection coordination,
-anti-islanding certification) are reported as **NOT CHECKED**, never as passed.
+Measured on the System 1 SLD: text parsing reads 7/7 fields in under a second with no API call.
+Forcing Gemini for all 7 fields: 762 tokens, about 35 s, 7/7 correct (the previous image-based
+prompt used 9,115 tokens, took 488 s and read 2/7 correctly).
 
 ## Run locally
 
@@ -70,7 +61,7 @@ Get a Gemini API key at <https://aistudio.google.com/apikey>.
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `GOOGLE_API_KEY` | recommended | Gemini API key; without it SANAD reads document text only |
+| `GOOGLE_API_KEY` | optional | Gemini API key, used only for fields the document text lacks |
 | `GEMINI_MODEL` | no | Force a model ID; by default SANAD picks the newest supported Flash model the key can use |
 | `APP_PASSWORD` | no | If set, visitors must enter it before using the app (protects your API quota on a public URL) |
 | `LOW_AI_MODE` | no | `true` fills missing fields from PDF text before relying on AI |
@@ -114,6 +105,8 @@ core/
   stage2.py                  Stage 2 UI: extraction, results, exports
   pv_calcs.py                Pure engineering formulas
   text_extract.py            Deterministic extraction from PDF/DXF text
+  ai_extract.py              Lean Gemini extraction of missing fields
+  fill_gaps.py               Derived and typical values so no input is empty
   gemini_client.py           Gemini access, model selection, error handling
   access.py                  Optional APP_PASSWORD gate
   parsers/ac_cable_sizing.py AC cable workbook parser

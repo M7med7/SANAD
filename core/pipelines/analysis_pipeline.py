@@ -236,6 +236,7 @@ class AnalysisEngine:
         self._check_module_compatibility(data)
         self._check_protection(data)
         self._extract_cable_info(data)
+        self._note_typical_values(data)
         
         # Finalize standards
         self._finalize_standards()
@@ -778,6 +779,24 @@ class AnalysisEngine:
             status="NOT_CHECKED",
             details="Confirm on the inverter certificate; not extracted from datasheets",
         ))
+
+    def _note_typical_values(self, data: MergedExtraction) -> None:
+        """List inputs that used typical engineering values instead of document values."""
+        assumed = getattr(data, "assumed_fields", None) or []
+        if not assumed:
+            return
+        from core.fill_gaps import assumed_labels
+
+        labels = assumed_labels(data)
+        self.calculated["typical_value_inputs"] = labels
+        self._issue(
+            Severity.INFO,
+            "Typical Values Used",
+            "Typical engineering values used for: " + ", ".join(labels),
+            recommendation="Upload the module/inverter datasheets or edit these values to review the actual design",
+            reference="Design inputs",
+            priority_score=35,
+        )
 
     def _extract_cable_info(self, data: MergedExtraction) -> None:
         """Cable summary for the report; status is NOT_CHECKED when no drop is known."""

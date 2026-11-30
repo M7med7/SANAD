@@ -284,6 +284,7 @@ class MergedExtraction:
     modules_per_string: Optional[int] = None
     strings_per_mppt: Optional[int] = None
     total_strings: Optional[int] = None
+    total_modules: Optional[int] = None
     # Environment
     current_wind_speed: Optional[float] = None  # km/h
     max_wind_speed: Optional[float] = None      # km/h
@@ -298,6 +299,8 @@ class MergedExtraction:
 
     # Raw coefficient as extracted, kept so the UI can flag a rejected value
     temp_coeff_voc_raw: Optional[float] = None
+    # Inputs filled with typical engineering values (see core.fill_gaps)
+    assumed_fields: List[str] = field(default_factory=list)
 
     # Metadata
     confidence: float = 0.0
@@ -1033,6 +1036,7 @@ def merge_extractions(
     merged.modules_per_string = getattr(sld, "modules_per_string", None) or getattr(pv_module, "modules_per_string", None) or getattr(pv_module, "mps", None)
     merged.strings_per_mppt = getattr(sld, "strings_per_mppt", None) or getattr(inverter, "strings_per_mppt", None)
     merged.total_strings = getattr(sld, "total_strings", None)
+    merged.total_modules = getattr(sld, "total_modules", None)
 
     # --- Cables / voltage drop ---
     merged.dc_cable_size_mm2 = getattr(cables, "dc_cable_size_mm2", None) or getattr(sld, "dc_cable_size_mm2", None)
