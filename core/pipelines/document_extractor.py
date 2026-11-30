@@ -2,9 +2,14 @@
 Document extraction with fallback.
 
 Order per document:
-    1. Gemini Vision (when a key is configured and the API is reachable)
-    2. Deterministic text parsing (core.text_extract) — always run; it fills
-       any field Gemini left empty, and stands alone when Gemini is unavailable.
+    1. Deterministic text parsing (core.text_extract): values printed in the
+       document are exact, so they win whenever the text contains them.
+    2. Gemini Vision fills the fields text could not provide (scanned drawings,
+       values only shown graphically). Disagreements are listed in the notes.
+
+Live testing on the System 1 SLD showed why text must win: Gemini read
+610 Wp / 2,622 modules / 1,599 kWp where the drawing prints 615 Wp /
+3,132 modules / 1,926 kWp.
 
 All values come from the uploaded document. Fields neither method finds stay
 None and are completed by the user on the confirmation step.
@@ -23,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 SOURCE_AI = "Gemini Vision"
 SOURCE_TEXT = "document text"
+SOURCE_BOTH = "document text + Gemini Vision"
+_REL_TOLERANCE = 0.01
 _META = {"confidence", "source", "notes", "raw_text", "inverters"}
 
 
@@ -50,6 +57,23 @@ def _fill_gaps(primary: Any, secondary: Any) -> int:
     return filled
 
 
+def _conflicts(primary: Any, secondary: Any) -> list:
+    """Fields both sources filled with materially different values."""
+    out = []
+    for f in fields(primary):
+        if f.name in _META:
+            continue
+        a, b = getattr(primary, f.name), getattr(secondary, f.name, None)
+        if a in (None, "") or b in (None, ""):
+            continue
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if abs(a - b) > _REL_TOLERANCE * max(abs(a), abs(b), 1e-9):
+                out.append(f"{f.name} {b} vs {a}")
+        elif str(a).strip().upper() != str(b).strip().upper():
+            out.append(f"{f.name} {b} vs {a}")
+    return out
+
+
 def extract_document(
     session: ExtractionSession,
     file_bytes: bytes,
@@ -65,10 +89,17 @@ def extract_document(
         try:
             ai_result = run_full_extraction(file_bytes, doc_type=doc_type, file_name=file_name,
                                             use_ocr=use_ocr, ocr_timeout=75)
-            filled = _fill_gaps(ai_result, text_result)
+            if text_result.confidence == 0:
+                return ai_result, SOURCE_AI  # no usable text (e.g. scanned): Gemini only
+            conflicts = _conflicts(text_result, ai_result)
+            filled = _fill_gaps(text_result, ai_result)
+            notes = [text_result.notes]
             if filled:
-                ai_result.notes = f"{ai_result.notes} | {filled} field(s) completed from document text".strip(" |")
-            return ai_result, SOURCE_AI
+                notes.append(f"{filled} field(s) added by Gemini Vision")
+            if conflicts:
+                notes.append("Gemini read differently (kept document value): " + "; ".join(conflicts))
+            text_result.notes = " | ".join(n for n in notes if n)
+            return text_result, SOURCE_BOTH if filled else SOURCE_TEXT
         except GeminiError as exc:
             session.ai_available = False
             session.ai_error = str(exc)

@@ -42,11 +42,21 @@ def test_ai_failure_falls_back_and_is_not_retried(with_key, monkeypatch):
     assert session.ai_available is False and "rejected" in session.ai_error
 
 
-def test_ai_result_wins_and_text_fills_gaps(with_key, monkeypatch):
-    ai = SLDExtraction(modules_per_string=20, source="gemini_vision", notes="vision")
+def test_document_values_win_and_gemini_fills_gaps(with_key, monkeypatch):
+    # Mirrors the live run: Gemini misread the drawing but can supply fields text lacks.
+    ai = SLDExtraction(total_modules=2622, pv_module_power_w=610, modules_per_string=18,
+                       inverter_dc_max_voltage_v=1100, source="gemini_vision", notes="vision")
     monkeypatch.setattr(dx, "run_full_extraction", lambda *a, **k: ai)
     result, source = dx.extract_document(dx.ExtractionSession(), SLD.read_bytes(), "sld", SLD.name)
-    assert source == dx.SOURCE_AI
-    assert result.modules_per_string == 20          # AI value kept
-    assert result.total_modules == 3132             # gap filled from text
-    assert "completed from document text" in result.notes
+    assert source == dx.SOURCE_BOTH
+    assert (result.total_modules, result.pv_module_power_w) == (3132, 615)  # printed values kept
+    assert result.inverter_dc_max_voltage_v == 1100                       # gap filled by Gemini
+    assert "total_modules 2622 vs 3132" in result.notes
+
+
+def test_scanned_document_uses_gemini_only(with_key, monkeypatch):
+    ai = SLDExtraction(total_modules=500, source="gemini_vision")
+    monkeypatch.setattr(dx, "run_full_extraction", lambda *a, **k: ai)
+    monkeypatch.setattr(dx, "extract_from_text", lambda *a, **k: SLDExtraction(confidence=0))
+    result, source = dx.extract_document(dx.ExtractionSession(), b"%PDF scanned", "sld", "scan.pdf")
+    assert source == dx.SOURCE_AI and result.total_modules == 500
