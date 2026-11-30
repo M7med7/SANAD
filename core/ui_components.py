@@ -26,6 +26,10 @@ def render_map(
         zoom_start=zoom,
         tiles="OpenStreetMap",  # CartoDB basemaps now require an API key
         control_scale=True,
+        # The map only confirms the site: don't let it capture page scrolling on phones.
+        scrollWheelZoom=False,
+        dragging=False,
+        touchZoom=False,
     )
 
     tip = label or "Selected site"
